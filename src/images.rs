@@ -1,13 +1,13 @@
 //! 私人图片本地缓存与鉴权输出（海报、横版封面、剧照），拒绝上游占位图重定向。
 
-use crate::{net::NetClient, App, Result, BAD, MISSING};
+use crate::{auth::Owner, net::NetClient, App, Result, BAD, MISSING};
 use axum::{
     body::Body,
     extract::{Path, State},
-    http::{header, Method, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     response::Response,
     routing::get,
-    Router,
+    Extension, Router,
 };
 use ring::digest::{digest, SHA256};
 use std::{collections::HashMap, path::PathBuf};
@@ -70,6 +70,39 @@ pub fn safe_cache_path(cache_key: &str) -> Option<PathBuf> {
     Some(PathBuf::from(IMAGE_CACHE_DIR).join(cache_key))
 }
 
+pub async fn store_cached_bytes(
+    bytes: &[u8],
+    kind: &str,
+    ext: &str,
+    content_type: &str,
+) -> Option<CachedImage> {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let hash = data_encoding::HEXLOWER.encode(&digest(&SHA256, bytes).as_ref()[..16]);
+    let cache_key = format!("{kind}/{hash}.{ext}");
+    let target = safe_cache_path(&cache_key)?;
+    if let Some(parent) = target.parent() {
+        if tokio::fs::create_dir_all(parent).await.is_err() {
+            return None;
+        }
+    }
+    let tmp = target.with_extension(format!("{ext}.tmp"));
+    if tokio::fs::write(&tmp, bytes).await.is_err() {
+        return None;
+    }
+    if tokio::fs::rename(&tmp, &target).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+    Some(CachedImage {
+        source_site: "local".to_owned(),
+        source_url: String::new(),
+        cache_key,
+        content_type: content_type.to_owned(),
+    })
+}
+
 pub async fn download_first(
     client: &NetClient,
     urls: &[String],
@@ -94,37 +127,88 @@ pub async fn download_first(
         let Some((ext, content_type)) = detect_image_format(&resp.body) else {
             continue;
         };
-        let hash = data_encoding::HEXLOWER.encode(&digest(&SHA256, &resp.body).as_ref()[..16]);
-        let cache_key = format!("{kind}/{hash}.{ext}");
-        let Some(target) = safe_cache_path(&cache_key) else {
+        let Some(mut img) = store_cached_bytes(&resp.body, kind, ext, content_type).await else {
             continue;
         };
-        if let Some(parent) = target.parent() {
-            if tokio::fs::create_dir_all(parent).await.is_err() {
-                continue;
-            }
-        }
-        let tmp = target.with_extension(format!("{ext}.tmp"));
-        if tokio::fs::write(&tmp, &resp.body).await.is_err() {
-            continue;
-        }
-        if tokio::fs::rename(&tmp, &target).await.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            continue;
-        }
-        return Some(CachedImage {
-            source_site: site_hint.unwrap_or("unknown").to_owned(),
-            source_url: raw_url.clone(),
-            cache_key,
-            content_type: content_type.to_owned(),
-        });
+        img.source_site = site_hint.unwrap_or("unknown").to_owned();
+        img.source_url = raw_url.clone();
+        return Some(img);
     }
     None
 }
 
+pub fn client_allows_gif(
+    format_param: Option<&str>,
+    accept_header: Option<&str>,
+    user_agent: Option<&str>,
+) -> bool {
+    if let Some(fmt) = format_param.map(|s| s.trim().to_ascii_lowercase()) {
+        if !fmt.is_empty() {
+            return fmt == "gif";
+        }
+    }
+    if let Some(accept) = accept_header.map(|s| s.to_ascii_lowercase()) {
+        let trimmed = accept.trim();
+        if !trimmed.is_empty() && !trimmed.contains("*/*") && !trimmed.contains("image/*") {
+            return trimmed.contains("image/gif");
+        }
+    }
+    if let Some(ua) = user_agent.map(|s| s.to_ascii_lowercase()) {
+        const UNSUPPORTED_NATIVE_UA: &[&str] = &[
+            "infuse",
+            "vidhub",
+            "senplayer",
+            "fileball",
+            "emby",
+            "jellyfin",
+            "kodi",
+            "vlc",
+            "mpv",
+            "lavf",
+            "cfnetwork",
+            "applecoremedia",
+            "okhttp",
+            "exoplayer",
+            "dalvik",
+        ];
+        if UNSUPPORTED_NATIVE_UA.iter().any(|marker| ua.contains(marker)) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn find_ready_image(
+    app: &App,
+    work_id: i64,
+    candidates: &[(&str, i32)],
+) -> Result<Option<(String, String)>> {
+    for &(kind, pos) in candidates {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT mi.cache_key, mi.content_type
+             FROM media_images mi
+             JOIN media_works w ON w.id = mi.work_id
+             WHERE mi.work_id=$1 AND mi.kind=$2 AND mi.position=$3 AND mi.status='ready'
+               AND w.publication_state IN ('published', 'draft')
+             LIMIT 1",
+        )
+        .bind(work_id)
+        .bind(kind)
+        .bind(pos)
+        .fetch_optional(&app.db)
+        .await?;
+        if row.is_some() {
+            return Ok(row);
+        }
+    }
+    Ok(None)
+}
+
 async fn item_image(
     State(app): State<App>,
+    Extension(owner): Extension<Owner>,
     Path(params): Path<HashMap<String, String>>,
+    headers: HeaderMap,
     method: Method,
 ) -> Result<Response> {
     let raw_item = params.get("item").ok_or(BAD)?;
@@ -143,48 +227,52 @@ async fn item_image(
         .transpose()?
         .unwrap_or(0);
 
-    let (primary_kind, fallback_kind) = match image_type.as_str() {
-        "primary" => ("poster", Some("thumb")),
-        "backdrop" => (if index > 0 { "extrafanart" } else { "thumb" }, Some("extrafanart")),
-        "thumb" => ("thumb", Some("poster")),
+    let format_param = owner.query.get("format");
+    let accept_header = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok());
+    let ua_header = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            if owner.ua.is_empty() {
+                None
+            } else {
+                Some(owner.ua.as_str())
+            }
+        });
+    let allows_gif = client_allows_gif(format_param, accept_header, ua_header);
+    let explicit_gif = format_param.is_some_and(|f| f.trim().eq_ignore_ascii_case("gif"));
+
+    let candidates: Vec<(&'static str, i32)> = match image_type.as_str() {
+        "preview" => {
+            if allows_gif {
+                vec![("preview", 0), ("preview_still", 0), ("thumb", 0), ("poster", 0)]
+            } else {
+                vec![("preview_still", 0), ("thumb", 0), ("poster", 0)]
+            }
+        }
+        "primary" => {
+            if explicit_gif && allows_gif {
+                vec![("preview", 0), ("poster", 0), ("thumb", 0), ("preview_still", 0)]
+            } else {
+                vec![("poster", 0), ("thumb", 0), ("preview_still", 0)]
+            }
+        }
+        "backdrop" => {
+            if index > 0 {
+                vec![("extrafanart", index - 1)]
+            } else if explicit_gif && allows_gif {
+                vec![("preview", 0), ("thumb", 0), ("extrafanart", 0), ("preview_still", 0)]
+            } else {
+                vec![("thumb", 0), ("extrafanart", 0), ("preview_still", 0)]
+            }
+        }
+        "thumb" => vec![("thumb", 0), ("preview_still", 0), ("poster", 0)],
         _ => return Err(MISSING),
     };
-    let pos = if image_type == "backdrop" && index > 0 {
-        index - 1
-    } else {
-        index
-    };
 
-    let mut row: Option<(String, String)> = sqlx::query_as(
-        "SELECT mi.cache_key, mi.content_type
-         FROM media_images mi
-         JOIN media_works w ON w.id = mi.work_id
-         WHERE mi.work_id=$1 AND mi.kind=$2 AND mi.position=$3 AND mi.status='ready'
-           AND w.publication_state IN ('published', 'draft')
-         LIMIT 1",
-    )
-    .bind(work_id)
-    .bind(primary_kind)
-    .bind(pos)
-    .fetch_optional(&app.db)
-    .await?;
-
-    if row.is_none() {
-        if let Some(fb) = fallback_kind {
-            row = sqlx::query_as(
-                "SELECT mi.cache_key, mi.content_type
-                 FROM media_images mi
-                 WHERE mi.work_id=$1 AND mi.kind=$2 AND mi.position=0 AND mi.status='ready'
-                 LIMIT 1",
-            )
-            .bind(work_id)
-            .bind(fb)
-            .fetch_optional(&app.db)
-            .await?;
-        }
-    }
-
-    let Some((cache_key, content_type)) = row else {
+    let Some((cache_key, content_type)) = find_ready_image(&app, work_id, &candidates).await? else {
         return Err(MISSING);
     };
     let path = safe_cache_path(&cache_key).ok_or(MISSING)?;
@@ -199,13 +287,14 @@ async fn item_image(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, len)
+        .header(header::VARY, "Accept, User-Agent")
         .body(body)
         .map_err(|_| crate::UPSTREAM)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_image_format, is_placeholder_url, safe_cache_path};
+    use super::{client_allows_gif, detect_image_format, is_placeholder_url, safe_cache_path};
 
     #[test]
     fn rejects_placeholders_and_traversal_keys() {
@@ -215,5 +304,26 @@ mod tests {
         assert!(safe_cache_path("../etc/passwd").is_none());
         assert!(safe_cache_path("poster/0123abcd.jpg").is_some());
         assert_eq!(detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(("jpg", "image/jpeg")));
+    }
+
+    #[test]
+    fn negotiates_gif_vs_static_image_by_client_capability() {
+        assert!(client_allows_gif(
+            None,
+            Some("image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+            Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
+        ));
+        assert!(!client_allows_gif(Some("jpg"), Some("*/*"), Some("Mozilla/5.0")));
+        assert!(client_allows_gif(Some("gif"), Some("image/jpeg"), Some("Infuse/8.0")));
+        assert!(!client_allows_gif(
+            None,
+            Some("image/jpeg, image/png"),
+            Some("Mozilla/5.0")
+        ));
+        assert!(!client_allows_gif(
+            None,
+            Some("*/*"),
+            Some("Infuse/8.0.1 CFNetwork/1496 Darwin/23.5.0")
+        ));
     }
 }

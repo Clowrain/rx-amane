@@ -2,6 +2,7 @@
 /config.toml
 .env
 /cache/
+/data/
 /pg_data/
 
 /frontend/node_modules/

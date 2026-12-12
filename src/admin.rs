@@ -95,8 +95,10 @@ async fn list_works(
             'PublicationState', w.publication_state,
             'ReleaseDate', w.release_date,
             'Studio', st.name,
-            'HasPoster', EXISTS (SELECT 1 FROM media_images mi WHERE mi.work_id=w.id AND mi.kind IN ('poster','thumb') AND mi.status='ready'),
-            'PosterRevision', (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind IN ('poster','thumb') AND mi.status='ready' ORDER BY CASE WHEN mi.kind='poster' THEN 0 ELSE 1 END LIMIT 1),
+            'HasPoster', EXISTS (SELECT 1 FROM media_images mi WHERE mi.work_id=w.id AND mi.kind IN ('poster','thumb','preview_still') AND mi.status='ready'),
+            'PosterRevision', (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind IN ('poster','thumb','preview_still') AND mi.status='ready' ORDER BY CASE mi.kind WHEN 'poster' THEN 0 WHEN 'thumb' THEN 1 ELSE 2 END, mi.position ASC LIMIT 1),
+            'HasPreview', EXISTS (SELECT 1 FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='preview' AND mi.status='ready'),
+            'PreviewRevision', (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='preview' AND mi.status='ready' LIMIT 1),
             'MediaSourceCount', (SELECT count(DISTINCT v.id) FROM media_versions v JOIN active_files f ON f.version_id=v.id WHERE v.work_id=w.id AND f.part_no=1),
             'MediaSources', coalesce((
                 SELECT jsonb_agg(jsonb_build_object('Id', 'src_' || f.id, 'Version', v.label, 'PartNumber', f.part_no) ORDER BY v.priority DESC, v.id)

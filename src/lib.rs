@@ -8,6 +8,7 @@ mod images;
 mod library;
 pub mod net;
 mod playback;
+mod preview;
 pub mod recognizer;
 mod scanner;
 mod scraper;
@@ -71,6 +72,45 @@ struct Config {
     page_size: i32,
 }
 
+fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+    let (raw_key, raw_val) = body.split_once('=')?;
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let val = raw_val.trim();
+    let parsed = if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace("\\n", "\n")
+    } else if let Some(inner) = val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner.to_owned()
+    } else {
+        val.split(" #").next().unwrap_or(val).trim().to_owned()
+    };
+    Some((key.to_owned(), parsed))
+}
+
+/// 在启动异步运行时前加载当前目录 `.env`（已存在的进程环境变量优先）。
+pub fn load_dotenv() {
+    let Ok(content) = std::fs::read_to_string(".env") else {
+        return;
+    };
+    for line in content.lines() {
+        if let Some((key, value)) = parse_dotenv_line(line) {
+            if env::var_os(&key).is_none() {
+                env::set_var(key, value);
+            }
+        }
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0'])
 }
@@ -91,8 +131,58 @@ fn secret(name: &str) -> anyhow::Result<String> {
         .with_context(|| format!("缺少环境变量 {name}"))
 }
 
+fn opt_env(name: &str) -> Option<String> {
+    env::var(name).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn parse_roots(raw: &str) -> anyhow::Result<Vec<String>> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "缺少扫描根 RX_AMANE_ROOTS");
+    let roots = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(trimmed)
+            .context("RX_AMANE_ROOTS JSON 数组格式无效")?
+    } else {
+        trimmed
+            .split([',', '\n'])
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    Ok(roots)
+}
+
+fn load_config() -> anyhow::Result<Config> {
+    if opt_env("RX_AMANE_ALIST_BASE_URL").is_some() || !std::path::Path::new("config.toml").exists() {
+        let listen_raw = opt_env("RX_AMANE_LISTEN").unwrap_or_else(|| "127.0.0.1:18096".into());
+        let database_port_raw = opt_env("RX_AMANE_DB_PORT").unwrap_or_else(|| "15432".into());
+        let page_size_raw = opt_env("RX_AMANE_PAGE_SIZE").unwrap_or_else(|| "100".into());
+        return Ok(Config {
+            listen: listen_raw
+                .parse()
+                .with_context(|| format!("RX_AMANE_LISTEN 地址无效: {listen_raw}"))?,
+            database_host: opt_env("RX_AMANE_DB_HOST").unwrap_or_else(|| "127.0.0.1".into()),
+            database_port: database_port_raw
+                .parse()
+                .with_context(|| format!("RX_AMANE_DB_PORT 端口无效: {database_port_raw}"))?,
+            owner: opt_env("RX_AMANE_OWNER").unwrap_or_else(|| "owner".into()),
+            alist_base_url: secret("RX_AMANE_ALIST_BASE_URL")?,
+            alist_username: secret("RX_AMANE_ALIST_USERNAME")?,
+            path_prefix: env::var("RX_AMANE_PATH_PREFIX")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            roots: parse_roots(&secret("RX_AMANE_ROOTS")?)?,
+            page_size: page_size_raw
+                .parse()
+                .with_context(|| format!("RX_AMANE_PAGE_SIZE 数值无效: {page_size_raw}"))?,
+        });
+    }
+    Ok(toml::from_str(&std::fs::read_to_string("config.toml")?)?)
+}
+
 pub async fn serve() -> anyhow::Result<()> {
-    let cfg: Config = toml::from_str(&std::fs::read_to_string("config.toml")?)?;
+    load_dotenv();
+    let cfg = load_config()?;
     ensure!(
         cfg.page_size > 0 && !cfg.roots.is_empty() && !cfg.owner.trim().is_empty(),
         "配置缺少所有者、有效分页大小或扫描根"
@@ -216,4 +306,46 @@ pub async fn serve() -> anyhow::Result<()> {
     println!("rx-amane {}", listener.local_addr()?);
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_dotenv_line, parse_roots};
+
+    #[test]
+    fn parses_dotenv_lines_with_quotes_and_comments() {
+        assert_eq!(parse_dotenv_line("# comment"), None);
+        assert_eq!(parse_dotenv_line(""), None);
+        assert_eq!(
+            parse_dotenv_line(r#"export RX_AMANE_ROOTS="/🎬我的网盘/合集/其他""#),
+            Some((
+                "RX_AMANE_ROOTS".into(),
+                "/🎬我的网盘/合集/其他".into()
+            ))
+        );
+        assert_eq!(
+            parse_dotenv_line("RX_AMANE_ALIST_PASSWORD='p@ss#123'"),
+            Some(("RX_AMANE_ALIST_PASSWORD".into(), "p@ss#123".into()))
+        );
+        assert_eq!(
+            parse_dotenv_line("RX_AMANE_PAGE_SIZE=100 # inline comment"),
+            Some(("RX_AMANE_PAGE_SIZE".into(), "100".into()))
+        );
+    }
+
+    #[test]
+    fn parses_roots_from_comma_or_json() {
+        assert_eq!(
+            parse_roots("/🎬我的网盘/合集/其他").unwrap(),
+            vec!["/🎬我的网盘/合集/其他"]
+        );
+        assert_eq!(
+            parse_roots("/115/A, /115/B").unwrap(),
+            vec!["/115/A", "/115/B"]
+        );
+        assert_eq!(
+            parse_roots(r#"["/🎬我的网盘/合集/其他","/115/B"]"#).unwrap(),
+            vec!["/🎬我的网盘/合集/其他", "/115/B"]
+        );
+    }
 }

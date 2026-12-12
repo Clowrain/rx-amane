@@ -278,6 +278,65 @@ async fn record(
     .await
 }
 
+fn title_from_path(logical_path: &str) -> String {
+    let filename = logical_path.rsplit('/').next().unwrap_or(logical_path);
+    let stem = filename
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(filename)
+        .trim();
+    if stem.is_empty() {
+        "未命名视频".to_owned()
+    } else {
+        stem.to_owned()
+    }
+}
+
+/// 无法提取唯一番号或存在版本冲突时，不再拦截在待确认列表，而是以路径哈希直通入库上墙，
+/// 不加入外网番号刮削队列；后续仍可在详情抽屉手动改号合并。
+async fn bind_unidentified(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    file_id: i64,
+    definition: Option<&str>,
+) -> sqlx::Result<()> {
+    let (logical_path, hash): (String, i64) =
+        sqlx::query_as("SELECT logical_path, path_hash FROM media_files WHERE id=$1")
+            .bind(file_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let title = title_from_path(&logical_path);
+    let number_key = format!("RAW_{:016X}", hash as u64);
+    let label = definition.filter(|s| !s.is_empty()).unwrap_or("原盘");
+    let work_id: i64 = sqlx::query_scalar(
+        "INSERT INTO media_works(number,number_key,title,content_type,publication_state)
+         VALUES('本地视频',$1,$2,'unidentified','published')
+         ON CONFLICT(number_key) DO UPDATE SET updated_at=media_works.updated_at
+         RETURNING id",
+    )
+    .bind(&number_key)
+    .bind(&title)
+    .fetch_one(&mut **tx)
+    .await?;
+    let version_id: i64 = sqlx::query_scalar(
+        "INSERT INTO media_versions(work_id,version_key,label) VALUES($1,$2,$3)
+         ON CONFLICT(work_id,version_key) DO UPDATE SET label=media_versions.label
+         RETURNING id",
+    )
+    .bind(work_id)
+    .bind(&number_key)
+    .bind(label)
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE media_files SET version_id=$2,part_no=1,match_state='bound',match_reason=NULL WHERE id=$1",
+    )
+    .bind(file_id)
+    .bind(version_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn finish(
     app: &App,
     root: i64,
@@ -322,13 +381,7 @@ async fn finish(
             continue;
         }
         if info.reason.is_some() || info.candidates.len() != 1 {
-            sqlx::query(
-                "UPDATE media_files SET match_state='review',match_reason=$2 WHERE id=$1",
-            )
-            .bind(file_id)
-            .bind(info.reason.unwrap_or("需要人工确认"))
-            .execute(&mut *tx)
-            .await?;
+            bind_unidentified(&mut tx, file_id, info.definition.as_deref()).await?;
             continue;
         }
         let number = &info.candidates[0];
@@ -364,12 +417,7 @@ async fn finish(
         .fetch_one(&mut *tx)
         .await?;
         if conflict {
-            sqlx::query(
-                "UPDATE media_files SET match_state='review',match_reason='同版本同段位已存在其他文件' WHERE id=$1",
-            )
-            .bind(file_id)
-            .execute(&mut *tx)
-            .await?;
+            bind_unidentified(&mut tx, file_id, info.definition.as_deref()).await?;
             continue;
         }
         sqlx::query(

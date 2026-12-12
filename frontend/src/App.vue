@@ -309,7 +309,7 @@ onUnmounted(() => {
       @open-media="openDetail"
     />
     <MediaDetailDrawer v-if="drawerMediaId" :media-id="drawerMediaId" :resume-source-id="resumeSourceId"
-      @progress="refreshProgress" @close="drawerMediaId = null" />
+      @progress="refreshProgress" @close="drawerMediaId = null; fetchOverview()" />
     <ToastContainer />
   </div>
 </template>

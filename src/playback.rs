@@ -156,6 +156,13 @@ async fn deliver(app: &App, owner: Owner, file: Source, method: Method) -> Resul
         .resolve(&file.logical_path, &owner.ua)
         .await
         .map_err(|_| UPSTREAM)?;
+    crate::preview::maybe_generate(
+        app.clone(),
+        file.work_id,
+        file.logical_path,
+        owner.ua,
+        file.runtime_ticks,
+    );
     Response::builder()
         .status(StatusCode::FOUND)
         .header(header::LOCATION, url)

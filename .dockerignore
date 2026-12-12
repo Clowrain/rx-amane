@@ -1,0 +1,8 @@
+/target/
+/pg_data/
+/data/
+/cache/
+/frontend/node_modules/
+.env
+config.toml
+.git/

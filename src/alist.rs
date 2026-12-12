@@ -176,6 +176,8 @@ impl Alist {
             password: crate::secret("RX_AMANE_ALIST_PASSWORD")?,
             otp: std::env::var("RX_AMANE_ALIST_OTP_SECRET")
                 .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
                 .map(|s| {
                     data_encoding::BASE32_NOPAD
                         .decode(s.trim_end_matches('=').to_ascii_uppercase().as_bytes())

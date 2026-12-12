@@ -49,9 +49,10 @@ export const adminApi = {
     const data = await request('/api/admin/works?' + query, undefined, options)
     return { items: data.Items, total: data.TotalRecordCount }
   },
-  imageUrl(itemId, type = 'Primary', rev = 1) {
+  imageUrl(itemId, type = 'Primary', rev = 1, format = null) {
     const token = getAdminToken() || ''
-    return `/Items/${itemId}/Images/${type}?rev=${rev || 1}&api_key=${encodeURIComponent(token)}`
+    const fmt = format ? `&format=${encodeURIComponent(format)}` : ''
+    return `/Items/${itemId}/Images/${type}?rev=${rev || 1}${fmt}&api_key=${encodeURIComponent(token)}`
   },
   workDetail: (id, options) => request(`/api/admin/works/${id}`, undefined, options),
   triggerScrape: (id, kind) => request(`/api/admin/works/${id}/scrape`, { kind }),

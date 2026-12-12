@@ -21,6 +21,13 @@ const editValue = ref('')
 const subSearchingId = ref(null)
 const subResults = ref({})
 const subBindingId = ref(null)
+const drawerHoverPreview = ref(false)
+
+const primaryImage = computed(() => {
+  const imgs = media.value?.Images || []
+  return ['poster', 'thumb', 'preview_still'].map(k => imgs.find(i => i.kind === k)).find(Boolean) || null
+})
+const previewImage = computed(() => (media.value?.Images || []).find(i => i.kind === 'preview') || null)
 
 const subtitles = computed(() => active.value?.source.MediaStreams.filter(s => s.Type === 'Subtitle') || [])
 let lastReport = 0
@@ -271,12 +278,25 @@ onBeforeUnmount(() => {
         <!-- 刮削元数据与字段锁操作区 -->
         <section class="card rounded-2xl p-4 space-y-3">
           <div class="flex flex-wrap items-start gap-4">
-            <img
-              v-if="media.Images?.length"
-              :src="adminApi.imageUrl(media.Id, 'Primary', media.Images[0].revision)"
-              :alt="media.Name"
-              class="w-24 aspect-[2/3] object-cover rounded-xl border border-[var(--rx-border)] shrink-0"
-            />
+            <div
+              v-if="primaryImage || previewImage"
+              class="relative w-24 aspect-[2/3] rounded-xl border border-[var(--rx-border)] overflow-hidden shrink-0 bg-slate-950"
+              @mouseenter="drawerHoverPreview = true"
+              @mouseleave="drawerHoverPreview = false"
+            >
+              <img
+                v-if="primaryImage"
+                :src="adminApi.imageUrl(media.Id, 'Primary', primaryImage.revision)"
+                :alt="media.Name"
+                class="w-full h-full object-cover"
+              />
+              <img
+                v-if="previewImage && (drawerHoverPreview || !primaryImage)"
+                :src="adminApi.imageUrl(media.Id, 'Preview', previewImage.revision, 'gif')"
+                :alt="media.Name + ' 预览'"
+                class="w-full h-full object-cover absolute inset-0"
+              />
+            </div>
             <div class="flex-1 min-w-48 space-y-2 text-xs">
               <div class="flex flex-wrap gap-2">
                 <button @click="triggerScrape('force')" :disabled="busyAction" class="rx-btn rx-btn-primary px-3 py-1.5 text-xs">

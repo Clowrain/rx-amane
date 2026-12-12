@@ -193,6 +193,7 @@ struct WorkMeta {
     scores: sqlx::types::Json<Value>,
     poster_rev: Option<i64>,
     thumb_rev: Option<i64>,
+    preview_still_rev: Option<i64>,
     actors: sqlx::types::Json<Value>,
     tags: sqlx::types::Json<Value>,
 }
@@ -206,6 +207,7 @@ async fn load_work_meta(app: &App, ids: &[i64]) -> Result<std::collections::Hash
                 w.runtime_sec, st.name AS studio, se.name AS series, w.scores,
                 (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='poster' AND mi.position=0 AND mi.status='ready' LIMIT 1) AS poster_rev,
                 (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='thumb' AND mi.position=0 AND mi.status='ready' LIMIT 1) AS thumb_rev,
+                (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='preview_still' AND mi.position=0 AND mi.status='ready' LIMIT 1) AS preview_still_rev,
                 coalesce((SELECT jsonb_agg(jsonb_build_object('Name', a.name, 'Type', 'Actor') ORDER BY wa.position)
                           FROM work_actors wa JOIN actors a ON a.id=wa.actor_id WHERE wa.work_id=w.id), '[]'::jsonb) AS actors,
                 coalesce((SELECT jsonb_agg(t.name ORDER BY t.id)
@@ -249,10 +251,10 @@ fn movie(app: &App, owner: &Owner, files: &[Source], meta: Option<&WorkMeta>, de
     let mut backdrop_tags: Vec<String> = Vec::new();
     let mut runtime_ticks = recent.runtime_ticks;
     if let Some(m) = meta {
-        if let Some(rev) = m.poster_rev.or(m.thumb_rev) {
+        if let Some(rev) = m.poster_rev.or(m.thumb_rev).or(m.preview_still_rev) {
             image_tags["Primary"] = json!(format!("p_{rev}"));
         }
-        if let Some(rev) = m.thumb_rev {
+        if let Some(rev) = m.thumb_rev.or(m.preview_still_rev) {
             backdrop_tags.push(format!("b_{rev}"));
         }
         if runtime_ticks.is_none() {

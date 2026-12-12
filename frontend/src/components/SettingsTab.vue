@@ -102,10 +102,16 @@ onMounted(load)
           <input v-model.number="form.default_rate_limit" type="number" step="0.5" min="0.5" max="100" class="rx-input w-full mt-1 p-2 text-xs" />
         </label>
       </div>
-      <label class="inline-flex items-center gap-2 text-xs rx-ink-2 cursor-pointer">
-        <input v-model="form.chinese_preference" type="checkbox" />
-        启用中文展示标题偏好（优先 JavDB / AirAV，仍保留日文原题）
-      </label>
+      <div class="flex flex-wrap gap-x-6 gap-y-2">
+        <label class="inline-flex items-center gap-2 text-xs rx-ink-2 cursor-pointer">
+          <input v-model="form.chinese_preference" type="checkbox" />
+          启用中文展示标题偏好（优先 JavDB / AirAV，仍保留日文原题）
+        </label>
+        <label class="inline-flex items-center gap-2 text-xs rx-ink-2 cursor-pointer">
+          <input v-model="form.auto_preview_gif" type="checkbox" />
+          首次播放后自动后台抽取片段生成预览 GIF（串行队列，保护 NAS 性能）
+        </label>
+      </div>
     </div>
 
     <div v-if="testResults.length" class="rx-card p-4 space-y-2">

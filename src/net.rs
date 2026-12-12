@@ -84,6 +84,8 @@ pub struct ScrapingNetworkConfig {
     pub default_rate_limit: f64,
     #[serde(default = "default_true")]
     pub chinese_preference: bool,
+    #[serde(default = "default_true")]
+    pub auto_preview_gif: bool,
     #[serde(default)]
     pub official_routes: HashMap<String, String>,
     #[serde(default)]
@@ -106,6 +108,7 @@ impl Default for ScrapingNetworkConfig {
             max_retries: default_retries(),
             default_rate_limit: default_rate(),
             chinese_preference: true,
+            auto_preview_gif: true,
             official_routes: HashMap::new(),
             field_priority: HashMap::new(),
             field_blacklist: HashMap::new(),
@@ -201,6 +204,7 @@ impl ScrapingNetworkConfig {
             "max_retries": self.max_retries,
             "default_rate_limit": self.default_rate_limit,
             "chinese_preference": self.chinese_preference,
+            "auto_preview_gif": self.auto_preview_gif,
             "official_routes": self.official_routes,
             "field_priority": self.field_priority,
             "field_blacklist": self.field_blacklist,

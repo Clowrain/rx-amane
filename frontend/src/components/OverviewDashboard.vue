@@ -1,11 +1,12 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { adminApi } from '../api/admin'
 import { playbackTime } from '../utils/playback'
 import { Film, FolderGit2, Database, ListTodo, ArrowUpRight, Play } from 'lucide-vue-next'
 
 const props = defineProps({ roots: Array, pending: Number, recentMedia: Array, resumable: Array, total: Number, loading: Boolean })
 defineEmits(['navigate', 'open-detail'])
+const hoveredId = ref(null)
 const stats = computed(() => [
   { name: '在库影视', value: props.total, icon: Film, tab: 'poster', hint: '浏览媒体库海报墙' },
   { name: '待确认文件', value: props.pending, icon: FolderGit2, tab: 'sync', hint: '绑定番号、版本与分段' },
@@ -78,6 +79,8 @@ const stats = computed(() => [
           :key="item.Id"
           type="button"
           @click="$emit('open-detail', item.Id)"
+          @mouseenter="hoveredId = item.Id"
+          @mouseleave="hoveredId = null"
           class="group text-left cursor-pointer min-w-0 focus:outline-none"
         >
           <div class="relative aspect-[2/3] w-full rounded-lg overflow-hidden bg-[var(--rx-surface-well)] border border-[var(--rx-border)] group-hover:border-[var(--rx-primary-border)] transition-colors flex items-center justify-center">
@@ -90,8 +93,14 @@ const stats = computed(() => [
             />
             <div v-else class="flex flex-col items-center justify-center gap-1 rx-ink-3 px-2 text-center">
               <Film class="w-5 h-5 opacity-50" aria-hidden="true" />
-              <span class="text-[10px] truncate max-w-full">{{ item.Number }}</span>
+              <span class="text-[10px] truncate max-w-full">{{ item.ContentType === 'unidentified' ? item.Name : item.Number }}</span>
             </div>
+            <img
+              v-if="hoveredId === item.Id && item.HasPreview"
+              :src="adminApi.imageUrl(item.Id, 'Preview', item.PreviewRevision, 'gif')"
+              :alt="item.Name + ' 预览'"
+              class="w-full h-full object-cover absolute inset-0 z-10 bg-slate-950"
+            />
           </div>
           <div class="mt-1.5 px-0.5 space-y-0.5">
             <div class="text-xs font-semibold rx-ink group-hover:text-[var(--rx-primary)] transition-colors truncate">
