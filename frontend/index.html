@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" data-accent="#10b981" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" content="#08110e" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="RX-Amane" />
+  <title>RX-Amane · 私人媒体库</title>
+  <script>
+    (function () {
+      try {
+        var mode = localStorage.getItem('rx_amane_theme_mode') || 'system';
+        var accent = localStorage.getItem('rx_amane_accent_color') || '#10b981';
+        if (!/^#[0-9a-fA-F]{6}$/.test(accent)) accent = '#10b981';
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var theme = mode === 'dark' || mode === 'light' ? mode : (prefersDark ? 'dark' : 'light');
+        var root = document.documentElement;
+        root.dataset.theme = theme;
+        root.dataset.accent = accent.toLowerCase();
+        root.classList.toggle('dark', theme === 'dark');
+        root.style.colorScheme = theme;
+        var tc = document.querySelector('meta[name="theme-color"]');
+        if (tc) tc.setAttribute('content', theme === 'dark' ? '#08110e' : '#f2f7f5');
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body class="rx-body min-h-dvh flex flex-col antialiased">
+  <div id="app" class="min-h-dvh flex flex-col"></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

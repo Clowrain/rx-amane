@@ -1,0 +1,379 @@
+<script setup>
+import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { X, Layers, Play, Loader2, RefreshCw, Lock, Unlock, Subtitles, Edit3 } from 'lucide-vue-next'
+import { adminApi, request } from '../api/admin'
+import { useToast } from '../composables/useToast'
+import { playbackTime } from '../utils/playback'
+
+const props = defineProps({ mediaId: String, resumeSourceId: String })
+const emit = defineEmits(['close', 'progress'])
+const toast = useToast()
+const media = ref(null)
+const video = ref(null)
+const active = ref(null)
+const loading = ref(false)
+const busyAction = ref(false)
+const renumberInput = ref('')
+const showRenumber = ref(false)
+const conflictWork = ref(null)
+const editingField = ref(null)
+const editValue = ref('')
+const subSearchingId = ref(null)
+const subResults = ref({})
+const subBindingId = ref(null)
+
+const subtitles = computed(() => active.value?.source.MediaStreams.filter(s => s.Type === 'Subtitle') || [])
+let lastReport = 0
+const controller = new AbortController()
+
+function fileSize(bytes) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  let index = 0
+  while (bytes >= 1024 && index < units.length - 1) {
+    bytes /= 1024
+    index++
+  }
+  return bytes.toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' ' + units[index]
+}
+
+async function loadDetail() {
+  media.value = await adminApi.workDetail(props.mediaId, { signal: controller.signal })
+  renumberInput.value = media.value.Number || ''
+}
+
+onMounted(async () => {
+  try {
+    await loadDetail()
+    if (props.resumeSourceId) {
+      const part = media.value.Parts.find(p => p.Id === props.resumeSourceId)
+      if (part) await play(part)
+      else toast.warn('上次播放的片源已不可用，请重新选择')
+    }
+  } catch (error) {
+    if (controller.signal.aborted) return
+    toast.error(error.message)
+    emit('close')
+  }
+})
+
+function report(event) {
+  const player = video.value
+  const playing = active.value
+  if (!playing?.ready || !Number.isFinite(player?.duration)) return
+  lastReport = Date.now()
+  const position = Math.round(player.currentTime * 1e7)
+  const duration = Math.round(player.duration * 1e7)
+  if (event === 'Stopped' && playing.stoppedAt === position) return
+  playing.stoppedAt = event === 'Stopped' ? position : null
+  const saved = request('/Sessions/Playing/' + event, {
+    ItemId: props.mediaId, MediaSourceId: playing.part.Id, PlaySessionId: playing.session,
+    PositionTicks: position, RunTimeTicks: duration
+  }, { keepalive: true })
+  if (event !== 'Stopped') {
+    saved.catch(error => toast.error(error.message))
+    return
+  }
+  emit('progress', saved)
+  saved.then(async () => {
+    if (controller.signal.aborted) return
+    const part = await request('/Items/' + playing.part.Id, undefined, { signal: controller.signal })
+    playing.part.UserData = part.UserData
+  }, () => { playing.stoppedAt = null }).catch(error => {
+    if (!controller.signal.aborted) toast.error(error.message)
+  })
+}
+
+function stop() {
+  report('Stopped')
+  active.value = null
+  video.value?.pause()
+}
+
+function resume() {
+  video.value.currentTime = active.value.source.UserData.PlaybackPositionTicks / 1e7
+  active.value.ready = true
+  lastReport = Date.now()
+}
+
+async function play(part) {
+  stop()
+  loading.value = true
+  try {
+    const info = await request('/Items/' + props.mediaId + '/PlaybackInfo',
+      { MediaSourceId: part.Id }, { signal: controller.signal })
+    active.value = { source: info.MediaSources[0], part, session: info.PlaySessionId, ready: false }
+    await nextTick()
+    video.value.scrollIntoView({ block: 'nearest' })
+    await video.value.play()
+  } catch (error) {
+    if (!controller.signal.aborted) toast.error(error.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function triggerScrape(kind) {
+  busyAction.value = true
+  try {
+    await adminApi.triggerScrape(props.mediaId, kind)
+    toast.success(kind === 'force' ? '已提交强制重刮' : '已提交重新聚合')
+    setTimeout(loadDetail, 1200)
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    busyAction.value = false
+  }
+}
+
+function fieldInfo(name) {
+  return (media.value?.Fields || []).find(f => f.field === name)
+}
+
+function currentFieldValue(name) {
+  if (!media.value) return ''
+  switch (name) {
+    case 'title': return media.value.Name || ''
+    case 'original_title': return media.value.OriginalTitle || ''
+    case 'plot': return media.value.Overview || ''
+    case 'release': return media.value.ReleaseDate || ''
+    case 'studio': return media.value.Studio || ''
+    case 'series': return media.value.Series || ''
+    default: return ''
+  }
+}
+
+async function toggleLock(name) {
+  const info = fieldInfo(name)
+  const locked = !(info?.locked)
+  try {
+    await adminApi.updateFieldLock(props.mediaId, {
+      field: name,
+      locked,
+      value: locked ? currentFieldValue(name) : null
+    })
+    toast.success(locked ? `已锁定 ${name}` : `已解锁 ${name}`)
+    setTimeout(loadDetail, 600)
+  } catch (e) {
+    toast.error(e.message)
+  }
+}
+
+function startEditField(name) {
+  editingField.value = name
+  editValue.value = currentFieldValue(name)
+}
+
+async function saveEditField() {
+  if (!editingField.value) return
+  try {
+    await adminApi.updateFieldLock(props.mediaId, {
+      field: editingField.value,
+      locked: true,
+      value: editValue.value
+    })
+    toast.success('已保存并锁定字段')
+    editingField.value = null
+    setTimeout(loadDetail, 600)
+  } catch (e) {
+    toast.error(e.message)
+  }
+}
+
+async function submitRenumber(merge = false) {
+  if (!renumberInput.value.trim()) return
+  busyAction.value = true
+  try {
+    const res = await adminApi.renumberWork(props.mediaId, { number: renumberInput.value.trim(), merge })
+    toast.success(res.merged ? '已合并到目标作品' : '已改号并触发重刮')
+    conflictWork.value = null
+    showRenumber.value = false
+    if (res.merged && res.work_id) {
+      emit('close')
+    } else {
+      setTimeout(loadDetail, 800)
+    }
+  } catch (e) {
+    if (e.status === 409 && e.data?.conflict_work_id) {
+      conflictWork.value = e.data
+    } else {
+      toast.error(e.message)
+    }
+  } finally {
+    busyAction.value = false
+  }
+}
+
+async function searchSubs(part) {
+  subSearchingId.value = part.FileId
+  try {
+    const res = await adminApi.searchSubtitles(part.FileId)
+    subResults.value[part.FileId] = res.candidates || []
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    subSearchingId.value = null
+  }
+}
+
+async function bindSub(part, cand) {
+  subBindingId.value = cand.id
+  try {
+    await adminApi.bindSubtitle(part.FileId, cand.id)
+    toast.success('已缓存并绑定字幕')
+    await loadDetail()
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    subBindingId.value = null
+  }
+}
+
+window.addEventListener('pagehide', stop)
+onBeforeUnmount(() => {
+  controller.abort()
+  window.removeEventListener('pagehide', stop)
+  stop()
+})
+</script>
+
+<template>
+  <div
+    v-if="mediaId"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="drawer-media-title"
+    class="rx-overlay fixed inset-0 z-50 flex justify-end"
+  >
+    <div @click="$emit('close')" class="flex-1"></div>
+    <div class="rx-drawer w-full max-w-3xl sm:border-l h-full flex flex-col overscroll-contain">
+      <div class="px-4 sm:px-6 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 sm:py-4 border-b border-[var(--rx-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[var(--rx-topbar-bg)] backdrop-blur-md shrink-0">
+        <div class="flex items-center justify-between gap-2 min-w-0">
+          <div class="flex flex-wrap items-center gap-2 min-w-0">
+            <h2 id="drawer-media-title" class="text-base sm:text-lg font-bold rx-ink truncate">{{ media?.Name || '影视详情与多版本源明细' }}</h2>
+            <span v-if="media" class="rx-badge-primary text-[11px] rounded-md px-2 py-0.5 font-mono">{{ media.Number }}</span>
+            <span v-if="media" class="text-[11px] rounded-md px-2 py-0.5 bg-[var(--rx-surface-well)] rx-ink-3">{{ media.ContentType || 'unknown' }}</span>
+          </div>
+          <button @click="emit('close')" aria-label="关闭详情抽屉" class="rx-icon-btn w-9 h-9 sm:hidden"><X class="w-4 h-4" /></button>
+        </div>
+        <button @click="emit('close')" class="rx-btn hidden sm:inline-flex px-3 py-2 text-xs"><X class="w-4 h-4" />关闭</button>
+      </div>
+      <div v-if="media" class="flex-1 overflow-y-auto overscroll-contain p-4 sm:p-6 space-y-5">
+        <section v-if="active" class="space-y-2">
+          <h3 class="text-sm font-semibold rx-ink">{{ active.part.Name }}</h3>
+          <video ref="video" :key="active.session" class="w-full max-h-[50vh] rounded-xl bg-black" controls playsinline
+            :src="active.source.DirectStreamUrl" @loadedmetadata="resume"
+            @timeupdate="Date.now() - lastReport > 10000 && report('Progress')" @pause="report('Stopped')" @ended="report('Stopped')">
+            <track v-for="sub in subtitles" :key="sub.Index" kind="subtitles" :label="sub.DisplayTitle"
+              :src="sub.DeliveryUrl.replace('Stream.' + sub.Codec + '?', 'Stream.vtt?')" :default="sub.IsDefault" />
+          </video>
+        </section>
+
+        <!-- 刮削元数据与字段锁操作区 -->
+        <section class="card rounded-2xl p-4 space-y-3">
+          <div class="flex flex-wrap items-start gap-4">
+            <img
+              v-if="media.Images?.length"
+              :src="adminApi.imageUrl(media.Id, 'Primary', media.Images[0].revision)"
+              :alt="media.Name"
+              class="w-24 aspect-[2/3] object-cover rounded-xl border border-[var(--rx-border)] shrink-0"
+            />
+            <div class="flex-1 min-w-48 space-y-2 text-xs">
+              <div class="flex flex-wrap gap-2">
+                <button @click="triggerScrape('force')" :disabled="busyAction" class="rx-btn rx-btn-primary px-3 py-1.5 text-xs">
+                  <RefreshCw class="w-3.5 h-3.5" />强制重刮
+                </button>
+                <button @click="triggerScrape('aggregate')" :disabled="busyAction" class="rx-btn px-3 py-1.5 text-xs">
+                  仅重新聚合
+                </button>
+                <button @click="showRenumber = !showRenumber" class="rx-btn px-3 py-1.5 text-xs">
+                  <Edit3 class="w-3.5 h-3.5" />改号
+                </button>
+              </div>
+              <div v-if="showRenumber" class="rx-well p-3 rounded-xl space-y-2">
+                <div class="flex gap-2">
+                  <input v-model.trim="renumberInput" class="rx-input flex-1 px-2.5 py-1.5 text-xs font-mono" placeholder="输入新番号" />
+                  <button @click="submitRenumber(false)" :disabled="busyAction" class="rx-btn rx-btn-primary px-3 py-1.5 text-xs">确认改号</button>
+                </div>
+                <div v-if="conflictWork" class="text-[11px] rx-warn-text space-y-1.5">
+                  <p>{{ conflictWork.message }}</p>
+                  <button @click="submitRenumber(true)" class="rx-btn rx-btn-soft px-2.5 py-1 text-xs">确认合并版本</button>
+                </div>
+              </div>
+              <div v-for="fname in ['title', 'original_title', 'studio', 'series', 'release']" :key="fname" class="flex items-center justify-between gap-2 py-0.5 border-b border-[var(--rx-border)]/50">
+                <div class="min-w-0 flex-1">
+                  <span class="rx-ink-3 mr-2">{{ fname }}:</span>
+                  <span v-if="editingField !== fname" class="rx-ink break-all">{{ currentFieldValue(fname) || '—' }}</span>
+                  <span v-else class="inline-flex gap-1.5 items-center">
+                    <input v-model="editValue" class="rx-input px-2 py-0.5 text-xs" />
+                    <button @click="saveEditField" class="rx-btn rx-btn-primary px-2 py-0.5 text-[11px]">保存</button>
+                    <button @click="editingField = null" class="rx-btn px-2 py-0.5 text-[11px]">取消</button>
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span v-if="fieldInfo(fname)?.sources?.length" class="text-[10px] font-mono rx-ink-3">{{ fieldInfo(fname).sources.join(',') }}</span>
+                  <button @click="startEditField(fname)" class="rx-icon-btn w-6 h-6" title="编辑并锁定"><Edit3 class="w-3 h-3" /></button>
+                  <button @click="toggleLock(fname)" class="rx-icon-btn w-6 h-6" :title="fieldInfo(fname)?.locked ? '已锁定，点击解锁' : '点击锁定'">
+                    <Lock v-if="fieldInfo(fname)?.locked" class="w-3 h-3 rx-primary-text" />
+                    <Unlock v-else class="w-3 h-3 rx-ink-3" />
+                  </button>
+                </div>
+              </div>
+              <div v-if="media.Overview" class="pt-1 text-xs rx-ink-2 leading-relaxed whitespace-pre-line">{{ media.Overview }}</div>
+              <div v-if="media.Actors?.length" class="flex flex-wrap gap-1.5 pt-1">
+                <span v-for="a in media.Actors" :key="a.name" class="px-2 py-0.5 rounded-md text-[11px] bg-[var(--rx-surface-well)] rx-ink-2">{{ a.name }}</span>
+              </div>
+              <div v-if="media.Tags?.length" class="flex flex-wrap gap-1.5 pt-1">
+                <span v-for="t in media.Tags" :key="t" class="px-2 py-0.5 rounded-md text-[10px] border border-[var(--rx-border)] rx-ink-3">{{ t }}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <h3 class="flex items-center gap-2 text-sm font-bold rx-ink">
+          <Layers class="w-4 h-4 rx-primary-text" />版本与分段
+          <Loader2 v-if="loading" class="animate-spin w-4 h-4" />
+        </h3>
+        <article v-for="part in media.Parts" :key="part.Id" class="card rounded-2xl p-4 space-y-3">
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <div class="space-y-1">
+              <h4 class="text-sm font-semibold rx-ink">{{ part.Name }}</h4>
+              <p class="text-xs font-mono rx-ink-3">
+                {{ part.Container.toUpperCase() }}
+                <span v-if="part.Definition"> · {{ part.Definition }}</span>
+                <span v-if="part.Size"> · {{ fileSize(part.Size) }}</span>
+                · {{ part.Subtitles?.length || 0 }} 条外挂字幕
+                <span v-if="part.UserData.Played"> · 已看</span>
+              </p>
+            </div>
+            <div class="flex items-center gap-2">
+              <button @click="searchSubs(part)" :disabled="subSearchingId === part.FileId" class="rx-btn px-3 py-2 text-xs">
+                <Subtitles class="w-3.5 h-3.5" />{{ subSearchingId === part.FileId ? '检索中…' : '搜索在线字幕' }}
+              </button>
+              <button @click="play(part)" :disabled="loading || active?.part.Id === part.Id" class="rx-btn rx-btn-primary px-3 py-2 text-xs">
+                <Play class="w-3.5 h-3.5" />{{ active?.part.Id === part.Id ? '当前片源' : part.UserData.PlaybackPositionTicks ? '续播 ' + playbackTime(part.UserData.PlaybackPositionTicks) : '播放' }}
+              </button>
+            </div>
+          </div>
+          <div v-if="part.Subtitles?.length" class="flex flex-wrap gap-1.5 text-[11px]">
+            <span v-for="s in part.Subtitles" :key="s.id" class="px-2 py-0.5 rounded-md bg-[var(--rx-surface-well)] border border-[var(--rx-border)] rx-ink-2">
+              [{{ s.source }}] {{ s.language }} · {{ s.format }}
+            </span>
+          </div>
+          <div v-if="subResults[part.FileId]" class="rx-well p-3 rounded-xl space-y-2 text-xs">
+            <div v-if="!subResults[part.FileId].length" class="rx-ink-3">未找到匹配的在线中文字幕</div>
+            <div v-for="cand in subResults[part.FileId]" :key="cand.id" class="flex items-center justify-between gap-2 py-1 border-b border-[var(--rx-border)]/50 last:border-0">
+              <div class="min-w-0">
+                <span class="font-mono rx-primary-text mr-1.5">[{{ cand.source }}]</span>
+                <span class="rx-ink truncate">{{ cand.title }}</span>
+                <span class="rx-ink-3 ml-1.5">{{ cand.language }} · {{ cand.format }}<template v-if="cand.part"> · 第{{ cand.part }}段</template><template v-if="cand.duration_diff_sec !== null"> · 时长差 {{ cand.duration_diff_sec }}s</template></span>
+              </div>
+              <button @click="bindSub(part, cand)" :disabled="subBindingId === cand.id" class="rx-btn rx-btn-soft px-2.5 py-1 text-[11px] shrink-0">绑定</button>
+            </div>
+          </div>
+          <p class="rx-well p-2.5 font-mono break-all text-[11px] rx-ink-2">{{ part.Path }}</p>
+        </article>
+      </div>
+      <Loader2 v-else class="m-auto w-6 h-6 rx-primary-text animate-spin" />
+    </div>
+  </div>
+</template>

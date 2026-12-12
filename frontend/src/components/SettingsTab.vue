@@ -1,0 +1,152 @@
+<script setup>
+import { ref, onMounted } from 'vue'
+import { Globe, Save, Activity } from 'lucide-vue-next'
+import { adminApi } from '../api/admin'
+import { useToast } from '../composables/useToast'
+
+const toast = useToast()
+const loading = ref(true)
+const saving = ref(false)
+const testing = ref(false)
+const form = ref(null)
+const cookies = ref({})
+const testResults = ref([])
+
+const siteLabels = {
+  dmm: 'DMM / FANZA',
+  javdb: 'JavDB',
+  javbus: 'JavBus',
+  official: '厂牌官网',
+  jav321: 'Jav321',
+  airav: 'AirAV',
+  xunlei: '迅雷字幕',
+  subtitlecat: 'SubtitleCat'
+}
+
+async function load() {
+  loading.value = true
+  try {
+    form.value = await adminApi.getScrapingSettings()
+    cookies.value = {}
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function save() {
+  saving.value = true
+  try {
+    const payload = JSON.parse(JSON.stringify(form.value))
+    for (const [site, cfg] of Object.entries(payload.sites || {})) {
+      if (cookies.value[site] !== undefined) {
+        cfg.cookie = cookies.value[site]
+      } else {
+        delete cfg.cookie
+      }
+      delete cfg.has_cookie
+    }
+    form.value = await adminApi.saveScrapingSettings(payload)
+    cookies.value = {}
+    toast.success('已保存网络与刮削设置（仅对新任务生效）')
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function runTest(site = null) {
+  testing.value = true
+  try {
+    const res = await adminApi.testScrapingSettings(site)
+    testResults.value = res.results || []
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    testing.value = false
+  }
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <section v-if="form" class="space-y-5">
+    <div class="rx-card p-5 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2 class="text-sm font-bold rx-ink flex items-center gap-2">
+          <Globe class="w-4 h-4 rx-primary-text" />全局代理与刮削策略（不影响小雅 AList 直连）
+        </h2>
+        <div class="flex gap-2">
+          <button @click="runTest()" :disabled="testing" class="rx-btn px-3 py-2 text-xs">
+            <Activity class="w-3.5 h-3.5" />{{ testing ? '检测中…' : '检测全站连通' }}
+          </button>
+          <button @click="save" :disabled="saving" class="rx-btn rx-btn-primary px-4 py-2 text-xs">
+            <Save class="w-3.5 h-3.5" />保存配置
+          </button>
+        </div>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs rx-ink-2">
+        <label>全局代理 (HTTP/SOCKS5/SOCKS5H)
+          <input v-model.trim="form.global_proxy" placeholder="http://127.0.0.1:7890" class="rx-input w-full mt-1 p-2 font-mono text-xs" />
+        </label>
+        <label>超时（秒）
+          <input v-model.number="form.timeout_sec" type="number" min="3" max="120" class="rx-input w-full mt-1 p-2 text-xs" />
+        </label>
+        <label>最大重试次数
+          <input v-model.number="form.max_retries" type="number" min="0" max="5" class="rx-input w-full mt-1 p-2 text-xs" />
+        </label>
+        <label>默认限速（请求/秒）
+          <input v-model.number="form.default_rate_limit" type="number" step="0.5" min="0.5" max="100" class="rx-input w-full mt-1 p-2 text-xs" />
+        </label>
+      </div>
+      <label class="inline-flex items-center gap-2 text-xs rx-ink-2 cursor-pointer">
+        <input v-model="form.chinese_preference" type="checkbox" />
+        启用中文展示标题偏好（优先 JavDB / AirAV，仍保留日文原题）
+      </label>
+    </div>
+
+    <div v-if="testResults.length" class="rx-card p-4 space-y-2">
+      <h3 class="text-xs font-bold rx-ink">连通性检测结果</h3>
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+        <div v-for="r in testResults" :key="r.site" class="rx-well p-2.5 rounded-xl flex items-center justify-between gap-2">
+          <span class="font-semibold rx-ink">{{ siteLabels[r.site] || r.site }}</span>
+          <span class="font-mono text-[11px]" :class="r.status === 'ok' ? 'text-emerald-400' : 'rx-warn-text'">{{ r.status }}</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <article v-for="(cfg, site) in form.sites" :key="site" class="rx-card p-4 space-y-3 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-sm font-bold rx-ink">{{ siteLabels[site] || site }}</span>
+          <div class="flex items-center gap-3">
+            <label class="inline-flex items-center gap-1.5 rx-ink-2">
+              <input v-model="cfg.enabled" type="checkbox" />启用
+            </label>
+            <label class="inline-flex items-center gap-1.5 rx-ink-2">
+              <input v-model="cfg.use_proxy" type="checkbox" />走代理
+            </label>
+            <button @click="runTest(site)" class="rx-btn px-2 py-1 text-[11px]">测速</button>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 rx-ink-2">
+          <label>分站代理（留空用全局）
+            <input v-model.trim="cfg.proxy" :disabled="!cfg.use_proxy" placeholder="socks5h://..." class="rx-input w-full mt-1 p-2 font-mono text-xs" />
+          </label>
+          <label>自定义域名
+            <input v-model.trim="cfg.base_url" placeholder="https://..." class="rx-input w-full mt-1 p-2 font-mono text-xs" />
+          </label>
+          <label>Cookie（{{ cfg.has_cookie ? '已配置，留空保持不变' : '未配置' }}）
+            <input v-model="cookies[site]" type="password" autocomplete="off" placeholder="留空不变，空格清除" class="rx-input w-full mt-1 p-2 font-mono text-xs" />
+          </label>
+          <label>限速（请求/秒）
+            <input v-model.number="cfg.rate_limit" type="number" step="0.5" min="0.1" placeholder="默认" class="rx-input w-full mt-1 p-2 text-xs" />
+          </label>
+        </div>
+      </article>
+    </div>
+  </section>
+</template>

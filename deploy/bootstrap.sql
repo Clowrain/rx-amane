@@ -1,0 +1,5 @@
+\set ON_ERROR_STOP on
+\getenv password RX_AMANE_DB_PASSWORD
+CREATE ROLE rx_amane LOGIN PASSWORD :'password';
+CREATE DATABASE rx_amane OWNER rx_amane;
+REVOKE ALL ON DATABASE rx_amane FROM PUBLIC;

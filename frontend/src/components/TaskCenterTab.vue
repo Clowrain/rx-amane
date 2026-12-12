@@ -1,0 +1,128 @@
+<script setup>
+import { ref, onMounted } from 'vue'
+import { Database, Zap, FolderGit2, RefreshCw, Sparkles } from 'lucide-vue-next'
+import { adminApi, request } from '../api/admin'
+import { useToast } from '../composables/useToast'
+
+defineProps({ roots: Array })
+const emit = defineEmits(['refresh', 'pending'])
+const labels = { running: '扫描中', completed: '已完成', partial: '部分完成', failed: '失败', cancelled: '已取消' }
+const taskLabels = { queued: '排队中', running: '刮削中', retry_wait: '等待重试', failed: '失败', succeeded: '已完成' }
+const failures = {
+  interrupted: '上次扫描因服务中断而停止，请重新同步',
+  list: '无法读取小雅目录，请检查连接和账号权限',
+  total_changed: '扫描期间目录条目总数发生变化，请重新同步',
+  missing_content: '小雅未返回可核对的目录内容',
+  page_size: '分页条目数与目录总数或每页上限不符',
+  invalid_entry: '目录中有重复条目或非法文件名',
+  page_limit: '目录页数超过扫描上限',
+  database: '保存扫描记录失败，请检查数据库连接',
+  reconciliation: '目录对账失败，请重新同步'
+}
+const toast = useToast()
+const starting = ref(null)
+const tasks = ref([])
+const loadingTasks = ref(false)
+const retrying = ref(null)
+
+async function loadTasks() {
+  loadingTasks.value = true
+  try {
+    tasks.value = await adminApi.listTasks()
+  } catch (error) {
+    toast.error(error.message)
+  } finally {
+    loadingTasks.value = false
+  }
+}
+
+async function scan(root) {
+  starting.value = root.id
+  try {
+    await request('/api/admin/roots/' + root.id + '/scan', {})
+    emit('refresh')
+    toast.success('已提交目录扫描')
+    setTimeout(loadTasks, 1000)
+  } catch (error) {
+    toast.error(error.message)
+  } finally {
+    starting.value = null
+  }
+}
+
+async function retry(task) {
+  retrying.value = task.id
+  try {
+    await adminApi.retryTask(task.id)
+    toast.success('已重新入队刮削 ' + task.number)
+    await loadTasks()
+    emit('refresh')
+  } catch (error) {
+    toast.error(error.message)
+  } finally {
+    retrying.value = null
+  }
+}
+
+onMounted(loadTasks)
+</script>
+<template>
+  <div class="space-y-6">
+    <section class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+      <div v-for="root in roots" :key="root.id" class="card p-5 rounded-2xl flex flex-col justify-between gap-4">
+        <div class="space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-sm font-bold rx-ink flex items-center gap-2 min-w-0">
+              <Database class="w-4 h-4 text-sky-400 shrink-0" />索引同步
+            </h2>
+            <span class="px-2 py-0.5 text-[11px] rounded-full rx-badge-primary">{{ labels[root.run?.status] || '未扫描' }}</span>
+          </div>
+          <p class="text-xs rx-ink-2 font-mono break-all">{{ root.path }}</p>
+          <p v-if="root.run" class="text-[11px] rx-ink-3 tabular-nums">
+            {{ new Date(root.run.started_at).toLocaleString() }} · 已扫描 {{ root.run.scanned_count }} 个视频
+            <span v-if="root.run.failure_kind" class="rx-danger-text"> · {{ failures[root.run.failure_kind] }}</span>
+          </p>
+        </div>
+        <div class="flex flex-wrap gap-2 pt-1">
+          <button class="rx-btn rx-btn-primary px-4 py-2 text-xs" @click="scan(root)" :disabled="starting === root.id || root.run?.status === 'running'">
+            <Zap class="w-3.5 h-3.5" />{{ root.run?.status === 'running' ? '同步中…' : '立即增量同步' }}
+          </button>
+          <button class="rx-btn px-4 py-2 text-xs" @click="emit('pending')"><FolderGit2 class="w-3.5 h-3.5" />待确认文件</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="rx-card p-5 space-y-4">
+      <div class="flex items-center justify-between gap-2">
+        <h2 class="text-sm font-bold rx-ink flex items-center gap-2">
+          <Sparkles class="w-4 h-4 rx-primary-text" />刮削任务队列
+        </h2>
+        <button class="rx-btn px-3 py-1.5 text-xs" @click="loadTasks" :disabled="loadingTasks">
+          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loadingTasks }" />刷新队列
+        </button>
+      </div>
+      <div v-if="!tasks.length" class="text-xs rx-ink-3 py-6 text-center">暂无刮削任务</div>
+      <div v-else class="space-y-2.5">
+        <article v-for="t in tasks" :key="t.id" class="rx-well p-3.5 rounded-xl flex flex-wrap items-center justify-between gap-3">
+          <div class="space-y-1 min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-mono text-xs font-bold rx-ink">{{ t.number }}</span>
+              <span class="text-[11px] rx-ink-3">{{ t.content_type || 'unknown' }} · {{ t.kind }}</span>
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold rx-badge-primary">{{ taskLabels[t.status] || t.status }}</span>
+              <span v-if="t.error_kind" class="text-[11px] rx-danger-text">{{ t.error_kind }}</span>
+            </div>
+            <p class="text-xs rx-ink-2 truncate">{{ t.title }}</p>
+            <div v-if="t.results && Object.keys(t.results).length" class="flex flex-wrap gap-1.5 text-[10px]">
+              <span v-for="(val, site) in t.results" :key="site" class="px-1.5 py-0.5 rounded bg-[var(--rx-surface-solid)] border border-[var(--rx-border)] font-mono rx-ink-3">
+                {{ site }}: {{ typeof val === 'string' ? val : val.kind }}
+              </span>
+            </div>
+          </div>
+          <button v-if="t.status !== 'running' && t.status !== 'queued'" @click="retry(t)" :disabled="retrying === t.id" class="rx-btn rx-btn-soft px-3 py-1.5 text-xs shrink-0">
+            <RefreshCw class="w-3.5 h-3.5" />重试
+          </button>
+        </article>
+      </div>
+    </section>
+  </div>
+</template>
