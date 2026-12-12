@@ -69,7 +69,7 @@ fn default_retries() -> u32 {
     2
 }
 fn default_rate() -> f64 {
-    3.0
+    0.8
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -142,7 +142,7 @@ impl ScrapingNetworkConfig {
         self.timeout_sec = self.timeout_sec.clamp(3, 120);
         self.max_retries = self.max_retries.clamp(0, 5);
         if !self.default_rate_limit.is_finite() || self.default_rate_limit <= 0.0 {
-            self.default_rate_limit = 3.0;
+            self.default_rate_limit = 0.8;
         }
         self.default_rate_limit = self.default_rate_limit.clamp(0.1, 100.0);
         if let Some(p) = self.global_proxy.as_deref().map(str::trim) {
@@ -543,6 +543,16 @@ impl NetClient {
                 HeaderValue::from_static(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 ),
+            );
+            hdrs.insert(
+                reqwest::header::ACCEPT,
+                HeaderValue::from_static(
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                ),
+            );
+            hdrs.insert(
+                reqwest::header::ACCEPT_LANGUAGE,
+                HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
             );
             for (k, v) in extra_headers {
                 if let (Ok(name), Ok(val)) = (

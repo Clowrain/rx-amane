@@ -60,6 +60,7 @@ export const adminApi = {
   renumberWork: (id, payload) => request(`/api/admin/works/${id}/renumber`, payload),
   listTasks: () => request('/api/admin/tasks'),
   retryTask: (id) => request(`/api/admin/tasks/${id}/retry`, {}),
+  rescrapeAll: () => request('/api/admin/tasks/rescrape-all', {}),
   searchSubtitles: (fileId) => request(`/api/admin/files/${fileId}/subtitles/search`),
   bindSubtitle: (fileId, candidateId) => request(`/api/admin/files/${fileId}/subtitles/bind`, { candidate_id: candidateId }),
   getScrapingSettings: () => request('/api/admin/settings/scraping'),

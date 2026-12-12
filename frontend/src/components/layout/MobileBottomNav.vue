@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue'
-import { LayoutDashboard, Film, ListTodo, SlidersHorizontal, Menu } from 'lucide-vue-next'
+import { LayoutDashboard, Film, ListTodo, Menu } from 'lucide-vue-next'
 
 const props = defineProps({
   activeTab: { type: String, required: true },
@@ -12,8 +12,7 @@ const emit = defineEmits(['switch-tab', 'open-menu'])
 const shortcuts = [
   { key: 'overview', label: '总览', icon: LayoutDashboard },
   { key: 'poster', label: '海报', icon: Film },
-  { key: 'tasks', label: '任务', icon: ListTodo },
-  { key: 'sync', label: "待确认", icon: SlidersHorizontal }
+  { key: 'tasks', label: '任务', icon: ListTodo }
 ]
 
 const shortcutKeys = new Set(shortcuts.map((s) => s.key))
@@ -28,7 +27,7 @@ const isMoreActive = computed(() => props.menuOpen || !shortcutKeys.has(props.ac
   >
     <div class="max-w-md mx-auto flex items-center gap-2.5 pointer-events-auto">
       <!-- 左侧 4 栏悬浮胶囊 -->
-      <div class="rx-mobile-capsule flex-1 grid grid-cols-4 gap-1 p-1.5 rounded-full">
+      <div class="rx-mobile-capsule flex-1 grid grid-cols-3 gap-1 p-1.5 rounded-full">
         <button
           v-for="item in shortcuts"
           :key="item.key"

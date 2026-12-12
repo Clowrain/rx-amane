@@ -1,11 +1,11 @@
 <script setup>
 import { ref, onMounted } from 'vue'
-import { Database, Zap, FolderGit2, RefreshCw, Sparkles } from 'lucide-vue-next'
+import { Database, Zap, RefreshCw, Sparkles } from 'lucide-vue-next'
 import { adminApi, request } from '../api/admin'
 import { useToast } from '../composables/useToast'
 
 defineProps({ roots: Array })
-const emit = defineEmits(['refresh', 'pending'])
+const emit = defineEmits(['refresh'])
 const labels = { running: '扫描中', completed: '已完成', partial: '部分完成', failed: '失败', cancelled: '已取消' }
 const taskLabels = { queued: '排队中', running: '刮削中', retry_wait: '等待重试', failed: '失败', succeeded: '已完成' }
 const failures = {
@@ -24,6 +24,7 @@ const starting = ref(null)
 const tasks = ref([])
 const loadingTasks = ref(false)
 const retrying = ref(null)
+const rescrapingAll = ref(false)
 
 async function loadTasks() {
   loadingTasks.value = true
@@ -64,6 +65,20 @@ async function retry(task) {
   }
 }
 
+async function rescrapeAll() {
+  rescrapingAll.value = true
+  try {
+    const res = await adminApi.rescrapeAll()
+    toast.success(`已入队 ${res.queued || 0} 部作品重新刮削`)
+    await loadTasks()
+    emit('refresh')
+  } catch (error) {
+    toast.error(error.message)
+  } finally {
+    rescrapingAll.value = false
+  }
+}
+
 onMounted(loadTasks)
 </script>
 <template>
@@ -87,7 +102,6 @@ onMounted(loadTasks)
           <button class="rx-btn rx-btn-primary px-4 py-2 text-xs" @click="scan(root)" :disabled="starting === root.id || root.run?.status === 'running'">
             <Zap class="w-3.5 h-3.5" />{{ root.run?.status === 'running' ? '同步中…' : '立即增量同步' }}
           </button>
-          <button class="rx-btn px-4 py-2 text-xs" @click="emit('pending')"><FolderGit2 class="w-3.5 h-3.5" />待确认文件</button>
         </div>
       </div>
     </section>
@@ -97,9 +111,14 @@ onMounted(loadTasks)
         <h2 class="text-sm font-bold rx-ink flex items-center gap-2">
           <Sparkles class="w-4 h-4 rx-primary-text" />刮削任务队列
         </h2>
-        <button class="rx-btn px-3 py-1.5 text-xs" @click="loadTasks" :disabled="loadingTasks">
-          <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loadingTasks }" />刷新队列
-        </button>
+        <div class="flex items-center gap-2">
+          <button class="rx-btn px-3 py-1.5 text-xs" @click="rescrapeAll" :disabled="rescrapingAll">
+            <Sparkles class="w-3.5 h-3.5" />{{ rescrapingAll ? '提交中…' : '全部重新刮削' }}
+          </button>
+          <button class="rx-btn px-3 py-1.5 text-xs" @click="loadTasks" :disabled="loadingTasks">
+            <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loadingTasks }" />刷新队列
+          </button>
+        </div>
       </div>
       <div v-if="!tasks.length" class="text-xs rx-ink-3 py-6 text-center">暂无刮削任务</div>
       <div v-else class="space-y-2.5">

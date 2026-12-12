@@ -15,7 +15,9 @@ pub fn spawn_worker(app: App) {
     tokio::spawn(async move {
         loop {
             match run_one(&app).await {
-                Ok(true) => continue,
+                Ok(true) => {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                }
                 Ok(false) => {
                     tokio::select! {
                         _ = app.scrape_notify.notified() => {}

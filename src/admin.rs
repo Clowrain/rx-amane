@@ -25,6 +25,7 @@ pub fn routes() -> Router<App> {
         .route("/works/:id/fields", post(update_field_lock))
         .route("/works/:id/renumber", post(renumber_work))
         .route("/tasks", get(list_tasks))
+        .route("/tasks/rescrape-all", post(rescrape_all))
         .route("/tasks/:id/retry", post(retry_task))
         .route("/files/:id/subtitles/search", get(search_subtitles))
         .route("/files/:id/subtitles/bind", post(bind_subtitle))
@@ -479,6 +480,25 @@ async fn retry_task(State(app): State<App>, Path(task_id): Path<i64>) -> Result<
     }
     app.scrape_notify.notify_one();
     Ok(Json(json!({"ok": true})))
+}
+
+async fn rescrape_all(State(app): State<App>) -> Result<Json<Value>> {
+    let inserted = sqlx::query(
+        "INSERT INTO scrape_tasks(work_id, kind, status)
+         SELECT w.id, 'force', 'queued'
+         FROM media_works w
+         WHERE coalesce(w.content_type, '') <> 'unidentified'
+           AND EXISTS (
+               SELECT 1 FROM media_versions v
+               JOIN active_files f ON f.version_id = v.id
+               WHERE v.work_id = w.id
+           )
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(&app.db)
+    .await?;
+    app.scrape_notify.notify_one();
+    Ok(Json(json!({"queued": inserted.rows_affected()})))
 }
 
 async fn search_subtitles(

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
-import { LayoutDashboard, Film, ListTodo, SlidersHorizontal, Settings, Menu, Search, RefreshCw, LogOut } from 'lucide-vue-next'
+import { LayoutDashboard, Film, ListTodo, Settings, Menu, Search, RefreshCw, LogOut } from 'lucide-vue-next'
 import { adminApi, request, getAdminToken, clearAdminToken, setUnauthorizedHandler } from './api/admin'
 import { useToast } from './composables/useToast'
 import LoginView from './components/LoginView.vue'
@@ -26,7 +26,6 @@ const drawerMediaId = ref(null)
 const resumeSourceId = ref(null)
 const refreshingOverview = ref(false)
 const roots = ref([])
-const pending = ref([])
 const recent = ref([])
 const resumable = ref([])
 const total = ref(0)
@@ -40,7 +39,6 @@ const navGroups = computed(() => [
   ] },
   { title: '入库与识别', items: [
     { key: 'tasks', label: '任务中心', icon: ListTodo, subtitle: '同步小雅目录，查看扫描与刮削队列' },
-    { key: 'sync', label: '待确认文件', icon: SlidersHorizontal, badge: pending.value.length, badgeActive: pending.value.length > 0, subtitle: '将文件绑定到作品、版本和段号' },
     { key: 'settings', label: '网络与刮削', icon: Settings, subtitle: '配置分站代理、域名、Cookie 与字段偏好' }
   ] }
 ])
@@ -61,7 +59,6 @@ function reset() {
   currentUser.value = drawerMediaId.value = null
   commandPaletteOpen.value = mobileMenuOpen.value = false
   roots.value = []
-  pending.value = []
   recent.value = []
   resumable.value = []
   resumeSourceId.value = null
@@ -74,13 +71,12 @@ async function fetchOverview() {
   const user = currentUser.value
   refreshingOverview.value = true
   try {
-    const [directories, files, media, resume] = await Promise.all([
-      request('/api/admin/roots'), request('/api/admin/pending'), adminApi.listMedia({ limit: 8 }),
+    const [directories, media, resume] = await Promise.all([
+      request('/api/admin/roots'), adminApi.listMedia({ limit: 8 }),
       request('/Users/' + user.Id + '/Items/Resume?Limit=8')
     ])
     if (user !== currentUser.value) return
     roots.value = directories
-    pending.value = files
     recent.value = media.items
     resumable.value = resume.Items
     total.value = media.total
@@ -279,12 +275,12 @@ onUnmounted(() => {
         </div>
       </header>
       <main class="flex-1 px-4 py-4 sm:px-6 lg:px-0.5 lg:py-0.5 pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-2 max-w-[1600px] w-full mx-auto min-w-0">
-        <OverviewDashboard v-if="activeTab === 'overview'" :roots="roots" :pending="pending.length"
+        <OverviewDashboard v-if="activeTab === 'overview'" :roots="roots"
           :recent-media="recent" :resumable="resumable" :total="total" :loading="refreshingOverview"
           @navigate="switchTab" @open-detail="openDetail" />
-        <TaskCenterTab v-else-if="activeTab === 'tasks'" :roots="roots" @refresh="fetchOverview" @pending="switchTab('sync')" />
+        <TaskCenterTab v-else-if="activeTab === 'tasks'" :roots="roots" @refresh="fetchOverview" />
         <SettingsTab v-else-if="activeTab === 'settings'" />
-        <PosterWallTab v-else :staging="activeTab === 'sync'" :pending="pending" :revision="revision"
+        <PosterWallTab v-else :revision="revision"
           @navigate="switchTab" @refresh="fetchOverview" @open-detail="openDetail" />
       </main>
       <footer class="hidden lg:block px-2 py-2">

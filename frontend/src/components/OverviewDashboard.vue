@@ -2,21 +2,20 @@
 import { computed, ref } from 'vue'
 import { adminApi } from '../api/admin'
 import { playbackTime } from '../utils/playback'
-import { Film, FolderGit2, Database, ListTodo, ArrowUpRight, Play } from 'lucide-vue-next'
+import { Film, Database, ListTodo, ArrowUpRight, Play } from 'lucide-vue-next'
 
-const props = defineProps({ roots: Array, pending: Number, recentMedia: Array, resumable: Array, total: Number, loading: Boolean })
+const props = defineProps({ roots: Array, recentMedia: Array, resumable: Array, total: Number, loading: Boolean })
 defineEmits(['navigate', 'open-detail'])
 const hoveredId = ref(null)
 const stats = computed(() => [
   { name: '在库影视', value: props.total, icon: Film, tab: 'poster', hint: '浏览媒体库海报墙' },
-  { name: '待确认文件', value: props.pending, icon: FolderGit2, tab: 'sync', hint: '绑定番号、版本与分段' },
   { name: '同步目录', value: props.roots.length, icon: Database, tab: 'tasks', hint: '查看小雅目录' },
   { name: '正在扫描', value: props.roots.filter(r => r.run?.status === 'running').length, icon: ListTodo, tab: 'tasks', hint: '查看任务进度' }
 ])
 </script>
 <template>
   <section class="space-y-5">
-    <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
       <button v-for="stat in stats" :key="stat.name" @click="$emit('navigate', stat.tab)"
         class="rx-card rx-card-interactive p-5 flex flex-col justify-between gap-3 text-left cursor-pointer group tabular-nums">
         <div class="flex items-center justify-between gap-2 w-full">
