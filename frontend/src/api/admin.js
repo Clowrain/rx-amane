@@ -44,11 +44,20 @@ export const adminApi = {
     const data = await request('/Users/AuthenticateByName', { Username, Pw })
     return { token: data.AccessToken, user: data.User }
   },
-  async listMedia({ keyword = '', limit = 30, offset = 0, state = 'all' }, options) {
-    const query = new URLSearchParams({ SearchTerm: keyword, Limit: limit, StartIndex: offset, State: state })
+  async listMedia({ keyword = '', limit = 30, offset = 0, state = 'all', favorite = false, tag = '', filter = '', sort = 'recent', seed = '0' }, options) {
+    const params = { SearchTerm: keyword, Limit: limit, StartIndex: offset, State: state, Sort: sort }
+    if (favorite) params.Favorite = 'true'
+    if (tag) params.Tag = tag
+    if (filter) params.Filter = filter
+    if (sort === 'random') params.Seed = String(seed)
+    const query = new URLSearchParams(params)
     const data = await request('/api/admin/works?' + query, undefined, options)
     return { items: data.Items, total: data.TotalRecordCount }
   },
+  listTags: () => request('/api/admin/tags'),
+  toggleFavorite: (id, favorite) => request(`/api/admin/works/${id}/favorite`, favorite === undefined ? {} : { favorite }),
+  updateCustomTags: (id, payload) => request(`/api/admin/works/${id}/custom-tags`, payload),
+  batchUpdateWorks: (payload) => request('/api/admin/works/batch', payload),
   imageUrl(itemId, type = 'Primary', rev = 1, format = null) {
     const token = getAdminToken() || ''
     const fmt = format ? `&format=${encodeURIComponent(format)}` : ''

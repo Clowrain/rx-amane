@@ -20,10 +20,14 @@ use serde_json::{json, Value};
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/works", get(list_works))
+        .route("/works/batch", post(batch_update_works))
         .route("/works/:id", get(work_detail))
+        .route("/works/:id/favorite", post(toggle_favorite))
+        .route("/works/:id/custom-tags", post(update_custom_tags))
         .route("/works/:id/scrape", post(trigger_scrape))
         .route("/works/:id/fields", post(update_field_lock))
         .route("/works/:id/renumber", post(renumber_work))
+        .route("/tags", get(list_custom_tags))
         .route("/tasks", get(list_tasks))
         .route("/tasks/rescrape-all", post(rescrape_all))
         .route("/tasks/:id/retry", post(retry_task))
@@ -60,10 +64,33 @@ async fn list_works(
         .map_err(|_| BAD)?;
     let term = q.get("SearchTerm").unwrap_or("");
     let state = q.get("State").unwrap_or("all");
+    let favorite_only = matches!(q.get("Favorite"), Some("true" | "1"));
+    let tag_filter = q.get("Tag").map(str::trim).unwrap_or("");
+    let quick_filter = q.get("Filter").unwrap_or("");
+    let sort_mode = q.get("Sort").unwrap_or("recent");
+    let seed = q.get("Seed").unwrap_or("0");
 
     let total: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM media_works w
          WHERE ($1 = 'all' OR w.publication_state = $1)
+           AND (NOT $3 OR w.is_favorite)
+           AND ($4 = '' OR EXISTS (
+               SELECT 1 FROM work_custom_tags wct
+               JOIN custom_tags ct ON ct.id = wct.tag_id
+               WHERE wct.work_id = w.id AND (ct.norm_key = lower($4) OR ct.name = $4)
+           ))
+           AND (
+               $5 = ''
+               OR ($5 = 'unidentified' AND w.content_type = 'unidentified')
+               OR ($5 = 'preview' AND EXISTS (
+                   SELECT 1 FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='preview' AND mi.status='ready'
+               ))
+               OR ($5 = 'unplayed' AND NOT EXISTS (
+                   SELECT 1 FROM media_versions v
+                   JOIN play_histories h ON h.version_id=v.id
+                   WHERE v.work_id=w.id AND h.user_id=$6 AND h.is_played
+               ))
+           )
            AND EXISTS (
                SELECT 1 FROM media_versions v
                JOIN active_files f ON f.version_id = v.id
@@ -78,10 +105,19 @@ async fn list_works(
                    JOIN actor_aliases aa ON aa.actor_id = wa.actor_id
                    WHERE wa.work_id = w.id AND strpos(lower(aa.alias), lower($2)) > 0
                )
+               OR EXISTS (
+                   SELECT 1 FROM work_custom_tags wct
+                   JOIN custom_tags ct ON ct.id = wct.tag_id
+                   WHERE wct.work_id = w.id AND strpos(lower(ct.name), lower($2)) > 0
+               )
            )",
     )
     .bind(state)
     .bind(term)
+    .bind(favorite_only)
+    .bind(tag_filter)
+    .bind(quick_filter)
+    .bind(owner.id)
     .fetch_one(&app.db)
     .await?;
 
@@ -96,6 +132,13 @@ async fn list_works(
             'PublicationState', w.publication_state,
             'ReleaseDate', w.release_date,
             'Studio', st.name,
+            'IsFavorite', w.is_favorite,
+            'CustomTags', coalesce((
+                SELECT jsonb_agg(ct.name ORDER BY wct.created_at, ct.id)
+                FROM work_custom_tags wct
+                JOIN custom_tags ct ON ct.id = wct.tag_id
+                WHERE wct.work_id = w.id
+            ), '[]'::jsonb),
             'HasPoster', EXISTS (SELECT 1 FROM media_images mi WHERE mi.work_id=w.id AND mi.kind IN ('poster','thumb','preview_still') AND mi.status='ready'),
             'PosterRevision', (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind IN ('poster','thumb','preview_still') AND mi.status='ready' ORDER BY CASE mi.kind WHEN 'poster' THEN 0 WHEN 'thumb' THEN 1 ELSE 2 END, mi.position ASC LIMIT 1),
             'HasPreview', EXISTS (SELECT 1 FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='preview' AND mi.status='ready'),
@@ -110,7 +153,12 @@ async fn list_works(
             'ScrapeStatus', (SELECT status FROM scrape_tasks t WHERE t.work_id=w.id ORDER BY t.id DESC LIMIT 1),
             'ScrapeError', (SELECT error_kind FROM scrape_tasks t WHERE t.work_id=w.id ORDER BY t.id DESC LIMIT 1),
             'UserData', jsonb_build_object(
-                'Played', false,
+                'Played', EXISTS (
+                    SELECT 1 FROM media_versions v
+                    JOIN play_histories h ON h.version_id=v.id
+                    WHERE v.work_id=w.id AND h.user_id=$5 AND h.is_played
+                ),
+                'IsFavorite', w.is_favorite,
                 'PlaybackPositionTicks', coalesce((
                     SELECT h.position_ticks FROM play_histories h
                     JOIN media_versions v ON v.id=h.version_id
@@ -122,6 +170,24 @@ async fn list_works(
          FROM media_works w
          LEFT JOIN studios st ON st.id = w.studio_id
          WHERE ($1 = 'all' OR w.publication_state = $1)
+           AND (NOT $6 OR w.is_favorite)
+           AND ($7 = '' OR EXISTS (
+               SELECT 1 FROM work_custom_tags wct
+               JOIN custom_tags ct ON ct.id = wct.tag_id
+               WHERE wct.work_id = w.id AND (ct.norm_key = lower($7) OR ct.name = $7)
+           ))
+           AND (
+               $8 = ''
+               OR ($8 = 'unidentified' AND w.content_type = 'unidentified')
+               OR ($8 = 'preview' AND EXISTS (
+                   SELECT 1 FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='preview' AND mi.status='ready'
+               ))
+               OR ($8 = 'unplayed' AND NOT EXISTS (
+                   SELECT 1 FROM media_versions v
+                   JOIN play_histories h ON h.version_id=v.id
+                   WHERE v.work_id=w.id AND h.user_id=$5 AND h.is_played
+               ))
+           )
            AND EXISTS (
                SELECT 1 FROM media_versions v
                JOIN active_files f ON f.version_id = v.id
@@ -136,8 +202,22 @@ async fn list_works(
                    JOIN actor_aliases aa ON aa.actor_id = wa.actor_id
                    WHERE wa.work_id = w.id AND strpos(lower(aa.alias), lower($2)) > 0
                )
+               OR EXISTS (
+                   SELECT 1 FROM work_custom_tags wct
+                   JOIN custom_tags ct ON ct.id = wct.tag_id
+                   WHERE wct.work_id = w.id AND strpos(lower(ct.name), lower($2)) > 0
+               )
            )
-         ORDER BY w.updated_at DESC, w.id DESC
+         ORDER BY
+           CASE WHEN $9 = 'favorite' THEN (CASE WHEN w.is_favorite THEN 0 ELSE 1 END) ELSE 0 END ASC,
+           CASE WHEN $9 = 'favorite' THEN w.favorited_at ELSE NULL END DESC NULLS LAST,
+           CASE WHEN $9 = 'played' THEN (
+               SELECT max(h.last_played_at) FROM media_versions v
+               JOIN play_histories h ON h.version_id=v.id
+               WHERE v.work_id=w.id AND h.user_id=$5
+           ) ELSE NULL END DESC NULLS LAST,
+           CASE WHEN $9 = 'random' THEN md5(w.id::text || ':' || $10) ELSE '' END ASC,
+           w.updated_at DESC, w.id DESC
          OFFSET $3 LIMIT $4",
     )
     .bind(state)
@@ -145,6 +225,11 @@ async fn list_works(
     .bind(i64::from(start))
     .bind(i64::from(limit))
     .bind(owner.id)
+    .bind(favorite_only)
+    .bind(tag_filter)
+    .bind(quick_filter)
+    .bind(sort_mode)
+    .bind(seed)
     .fetch_all(&app.db)
     .await?;
 
@@ -181,6 +266,9 @@ async fn work_detail(
             'ExternalIds', w.external_ids,
             'SourceUrls', w.source_urls,
             'MetadataRevision', w.metadata_revision,
+            'IsFavorite', w.is_favorite,
+            'CustomTags', coalesce((SELECT jsonb_agg(ct.name ORDER BY wct.created_at, ct.id)
+                                      FROM work_custom_tags wct JOIN custom_tags ct ON ct.id=wct.tag_id WHERE wct.work_id=w.id), '[]'::jsonb),
             'Actors', coalesce((SELECT jsonb_agg(jsonb_build_object('name', a.name, 'gender', wa.gender) ORDER BY wa.position)
                                 FROM work_actors wa JOIN actors a ON a.id=wa.actor_id WHERE wa.work_id=w.id), '[]'::jsonb),
             'Tags', coalesce((SELECT jsonb_agg(t.name ORDER BY t.id)
@@ -403,6 +491,22 @@ async fn renumber_work(
         .bind(target_id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "INSERT INTO work_custom_tags(work_id, tag_id)
+             SELECT $2, tag_id FROM work_custom_tags WHERE work_id=$1
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(work_id)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE media_works SET is_favorite = is_favorite OR coalesce((SELECT is_favorite FROM media_works WHERE id=$1), false) WHERE id=$2",
+        )
+        .bind(work_id)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM media_works WHERE id=$1")
             .bind(work_id)
             .execute(&mut *tx)
@@ -585,4 +689,212 @@ async fn test_scraping_settings(
         .map(|s| sites::check_connectivity(&client, s));
     let results = futures_util::future::join_all(futs).await;
     Ok(Json(json!({"results": results})))
+}
+
+#[derive(Deserialize, Default)]
+struct FavoriteRequest {
+    #[serde(default)]
+    favorite: Option<bool>,
+}
+
+async fn toggle_favorite(
+    State(app): State<App>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<FavoriteRequest>,
+) -> Result<Json<Value>> {
+    let work_id = parse_work_id(&raw_id)?;
+    let next: Option<bool> = sqlx::query_scalar(
+        "UPDATE media_works
+         SET is_favorite = coalesce($2, NOT is_favorite),
+             favorited_at = CASE WHEN coalesce($2, NOT is_favorite) THEN coalesce(favorited_at, now()) ELSE NULL END
+         WHERE id = $1
+         RETURNING is_favorite",
+    )
+    .bind(work_id)
+    .bind(req.favorite)
+    .fetch_optional(&app.db)
+    .await?;
+    let Some(is_favorite) = next else {
+        return Err(MISSING);
+    };
+    Ok(Json(json!({ "work_id": work_id, "is_favorite": is_favorite })))
+}
+
+#[derive(Deserialize, Default)]
+struct CustomTagsRequest {
+    #[serde(default)]
+    add: Option<String>,
+    #[serde(default)]
+    remove: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+async fn insert_custom_tag(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    work_id: i64,
+    raw_name: &str,
+) -> sqlx::Result<()> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Ok(());
+    }
+    let norm = name.to_lowercase();
+    let tag_id: i64 = sqlx::query_scalar(
+        "INSERT INTO custom_tags(name, norm_key) VALUES($1, $2)
+         ON CONFLICT(norm_key) DO UPDATE SET name = custom_tags.name
+         RETURNING id",
+    )
+    .bind(name)
+    .bind(&norm)
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query("INSERT INTO work_custom_tags(work_id, tag_id) VALUES($1, $2) ON CONFLICT DO NOTHING")
+        .bind(work_id)
+        .bind(tag_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn update_custom_tags(
+    State(app): State<App>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<CustomTagsRequest>,
+) -> Result<Json<Value>> {
+    let work_id = parse_work_id(&raw_id)?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM media_works WHERE id=$1)")
+        .bind(work_id)
+        .fetch_one(&app.db)
+        .await?;
+    if !exists {
+        return Err(MISSING);
+    }
+
+    let mut tx = app.db.begin().await?;
+    if let Some(full) = &req.tags {
+        sqlx::query("DELETE FROM work_custom_tags WHERE work_id=$1")
+            .bind(work_id)
+            .execute(&mut *tx)
+            .await?;
+        for name in full {
+            insert_custom_tag(&mut tx, work_id, name).await?;
+        }
+    }
+    if let Some(add_name) = &req.add {
+        insert_custom_tag(&mut tx, work_id, add_name).await?;
+    }
+    if let Some(rem_name) = &req.remove {
+        let trimmed = rem_name.trim();
+        if !trimmed.is_empty() {
+            sqlx::query(
+                "DELETE FROM work_custom_tags wct
+                 USING custom_tags ct
+                 WHERE wct.tag_id = ct.id AND wct.work_id = $1 AND (ct.norm_key = lower($2) OR ct.name = $2)",
+            )
+            .bind(work_id)
+            .bind(trimmed)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    sqlx::query(
+        "DELETE FROM custom_tags ct WHERE NOT EXISTS (SELECT 1 FROM work_custom_tags wct WHERE wct.tag_id = ct.id)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let tags: Vec<String> = sqlx::query_scalar(
+        "SELECT ct.name FROM work_custom_tags wct
+         JOIN custom_tags ct ON ct.id = wct.tag_id
+         WHERE wct.work_id = $1
+         ORDER BY wct.created_at, ct.id",
+    )
+    .bind(work_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "work_id": work_id, "tags": tags })))
+}
+
+async fn list_custom_tags(State(app): State<App>) -> Result<Json<Value>> {
+    let favorite_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM media_works w
+         WHERE w.is_favorite
+           AND EXISTS (SELECT 1 FROM media_versions v JOIN active_files f ON f.version_id = v.id WHERE v.work_id = w.id)",
+    )
+    .fetch_one(&app.db)
+    .await?;
+    let tags: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id', ct.id, 'name', ct.name, 'count', count(wct.work_id))
+         FROM custom_tags ct
+         JOIN work_custom_tags wct ON wct.tag_id = ct.id
+         JOIN media_works w ON w.id = wct.work_id
+         WHERE EXISTS (SELECT 1 FROM media_versions v JOIN active_files f ON f.version_id = v.id WHERE v.work_id = w.id)
+         GROUP BY ct.id
+         ORDER BY count(wct.work_id) DESC, ct.name ASC",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    Ok(Json(json!({ "favorite_count": favorite_count, "tags": tags })))
+}
+
+#[derive(Deserialize)]
+struct BatchWorksRequest {
+    work_ids: Vec<String>,
+    #[serde(default)]
+    favorite: Option<bool>,
+    #[serde(default)]
+    add_tag: Option<String>,
+    #[serde(default)]
+    remove_tag: Option<String>,
+}
+
+async fn batch_update_works(
+    State(app): State<App>,
+    Json(req): Json<BatchWorksRequest>,
+) -> Result<Json<Value>> {
+    let ids: Vec<i64> = req
+        .work_ids
+        .iter()
+        .map(|s| parse_work_id(s))
+        .collect::<Result<Vec<_>>>()?;
+    if ids.is_empty() {
+        return Ok(Json(json!({ "updated": 0 })));
+    }
+    let mut tx = app.db.begin().await?;
+    if let Some(fav) = req.favorite {
+        sqlx::query(
+            "UPDATE media_works
+             SET is_favorite = $2,
+                 favorited_at = CASE WHEN $2 THEN coalesce(favorited_at, now()) ELSE NULL END
+             WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .bind(fav)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(add_name) = req.add_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for &wid in &ids {
+            insert_custom_tag(&mut tx, wid, add_name).await?;
+        }
+    }
+    if let Some(rem_name) = req.remove_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sqlx::query(
+            "DELETE FROM work_custom_tags wct
+             USING custom_tags ct
+             WHERE wct.tag_id = ct.id AND wct.work_id = ANY($1) AND (ct.norm_key = lower($2) OR ct.name = $2)",
+        )
+        .bind(&ids)
+        .bind(rem_name)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM custom_tags ct WHERE NOT EXISTS (SELECT 1 FROM work_custom_tags wct WHERE wct.tag_id = ct.id)",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "updated": ids.len() })))
 }

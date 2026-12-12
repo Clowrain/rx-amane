@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { X, Layers, Play, Loader2, RefreshCw, Lock, Unlock, Subtitles, Edit3 } from 'lucide-vue-next'
+import { X, Layers, Play, Loader2, RefreshCw, Lock, Unlock, Subtitles, Edit3, Heart, Plus, Tag } from 'lucide-vue-next'
 import { adminApi, request } from '../api/admin'
 import { useToast } from '../composables/useToast'
 import { playbackTime } from '../utils/playback'
@@ -22,12 +22,18 @@ const subSearchingId = ref(null)
 const subResults = ref({})
 const subBindingId = ref(null)
 const drawerHoverPreview = ref(false)
+const customTagInput = ref('')
+const existingTags = ref([])
 
 const primaryImage = computed(() => {
   const imgs = media.value?.Images || []
   return ['poster', 'thumb', 'preview_still'].map(k => imgs.find(i => i.kind === k)).find(Boolean) || null
 })
 const previewImage = computed(() => (media.value?.Images || []).find(i => i.kind === 'preview') || null)
+const suggestedTags = computed(() => {
+  const current = new Set((media.value?.CustomTags || []).map(t => t.toLowerCase()))
+  return existingTags.value.filter(t => !current.has(t.name.toLowerCase())).slice(0, 10)
+})
 
 const subtitles = computed(() => active.value?.source.MediaStreams.filter(s => s.Type === 'Subtitle') || [])
 let lastReport = 0
@@ -44,8 +50,47 @@ function fileSize(bytes) {
 }
 
 async function loadDetail() {
-  media.value = await adminApi.workDetail(props.mediaId, { signal: controller.signal })
+  const [detail, tagsRes] = await Promise.all([
+    adminApi.workDetail(props.mediaId, { signal: controller.signal }),
+    adminApi.listTags().catch(() => ({ tags: [] }))
+  ])
+  media.value = detail
+  existingTags.value = tagsRes.tags || []
   renumberInput.value = media.value.Number || ''
+}
+
+async function toggleFavorite() {
+  if (!media.value) return
+  try {
+    const res = await adminApi.toggleFavorite(media.value.Id)
+    media.value.IsFavorite = res.is_favorite
+  } catch (e) {
+    toast.error(e.message)
+  }
+}
+
+async function addCustomTag(rawName = customTagInput.value) {
+  const name = rawName.trim()
+  if (!name || !media.value) return
+  try {
+    const res = await adminApi.updateCustomTags(media.value.Id, { add: name })
+    media.value.CustomTags = res.tags
+    customTagInput.value = ''
+    adminApi.listTags().then(r => { existingTags.value = r.tags || [] }).catch(() => {})
+  } catch (e) {
+    toast.error(e.message)
+  }
+}
+
+async function removeCustomTag(name) {
+  if (!media.value) return
+  try {
+    const res = await adminApi.updateCustomTags(media.value.Id, { remove: name })
+    media.value.CustomTags = res.tags
+    adminApi.listTags().then(r => { existingTags.value = r.tags || [] }).catch(() => {})
+  } catch (e) {
+    toast.error(e.message)
+  }
 }
 
 onMounted(async () => {
@@ -262,7 +307,17 @@ onBeforeUnmount(() => {
           </div>
           <button @click="emit('close')" aria-label="关闭详情抽屉" class="rx-icon-btn w-9 h-9 sm:hidden"><X class="w-4 h-4" /></button>
         </div>
-        <button @click="emit('close')" class="rx-btn hidden sm:inline-flex px-3 py-2 text-xs"><X class="w-4 h-4" />关闭</button>
+        <div class="flex items-center gap-2">
+          <button
+            v-if="media"
+            @click="toggleFavorite"
+            class="rx-btn px-3 py-2 text-xs"
+            :class="media.IsFavorite ? 'bg-rose-600 text-white border-rose-500' : ''"
+          >
+            <Heart class="w-3.5 h-3.5" :class="{ 'fill-current': media.IsFavorite }" />{{ media.IsFavorite ? '已收藏' : '收藏' }}
+          </button>
+          <button @click="emit('close')" class="rx-btn hidden sm:inline-flex px-3 py-2 text-xs"><X class="w-4 h-4" />关闭</button>
+        </div>
       </div>
       <div v-if="media" class="flex-1 overflow-y-auto overscroll-contain p-4 sm:p-6 space-y-5">
         <section v-if="active" class="space-y-2">
@@ -344,6 +399,44 @@ onBeforeUnmount(() => {
               </div>
               <div v-if="media.Tags?.length" class="flex flex-wrap gap-1.5 pt-1">
                 <span v-for="t in media.Tags" :key="t" class="px-2 py-0.5 rounded-md text-[10px] border border-[var(--rx-border)] rx-ink-3">{{ t }}</span>
+              </div>
+              <div class="pt-2 mt-2 border-t border-[var(--rx-border)]/70 space-y-2">
+                <div class="flex items-center gap-1.5 text-[11px] font-semibold rx-ink-2">
+                  <Tag class="w-3.5 h-3.5 rx-primary-text" />个人标签（不随刮削覆盖）
+                </div>
+                <div class="flex flex-wrap gap-1.5">
+                  <span
+                    v-for="tag in (media.CustomTags || [])"
+                    :key="tag"
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-[var(--rx-primary-soft)] text-[var(--rx-primary)] border border-[var(--rx-primary-border)]"
+                  >
+                    <span>#{{ tag }}</span>
+                    <button type="button" @click="removeCustomTag(tag)" aria-label="移除标签" class="hover:text-rose-400 cursor-pointer"><X class="w-3 h-3" /></button>
+                  </span>
+                </div>
+                <div class="flex gap-1.5">
+                  <input
+                    v-model.trim="customTagInput"
+                    placeholder="添加个人标签，回车保存…"
+                    class="rx-input px-2.5 py-1 text-xs flex-1 max-w-60"
+                    @keyup.enter="addCustomTag()"
+                  />
+                  <button type="button" @click="addCustomTag()" :disabled="!customTagInput" class="rx-btn rx-btn-soft px-2.5 py-1 text-xs">
+                    <Plus class="w-3.5 h-3.5" />添加
+                  </button>
+                </div>
+                <div v-if="suggestedTags.length" class="flex flex-wrap items-center gap-1 text-[10px] rx-ink-3">
+                  <span>快速添加:</span>
+                  <button
+                    v-for="t in suggestedTags"
+                    :key="t.id"
+                    type="button"
+                    @click="addCustomTag(t.name)"
+                    class="px-1.5 py-0.5 rounded bg-[var(--rx-surface-well)] border border-[var(--rx-border)] hover:border-[var(--rx-primary-border)] rx-ink-2 cursor-pointer"
+                  >
+                    + {{ t.name }}
+                  </button>
+                </div>
               </div>
             </div>
           </div>

@@ -1,5 +1,9 @@
 use crate::{alist, auth::Owner, path_hash, valid_path, App, Result, BAD, MISSING};
-use axum::{extract::State, routing::get, Extension, Json, Router};
+use axum::{
+    extract::{Path, State},
+    routing::{get, post},
+    Extension, Json, Router,
+};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,6 +24,7 @@ pub fn routes() -> Router<App> {
         .route("/Items/:item", get(detail))
         .route("/Videos/:item/AdditionalParts", get(additional))
         .route("/Users/:user/Videos/:item/AdditionalParts", get(additional))
+        .route("/Users/:user/FavoriteItems/:item", post(favorite_item).delete(unfavorite_item))
         .route("/Search/Hints", get(search))
 }
 
@@ -194,8 +199,10 @@ struct WorkMeta {
     poster_rev: Option<i64>,
     thumb_rev: Option<i64>,
     preview_still_rev: Option<i64>,
+    is_favorite: bool,
     actors: sqlx::types::Json<Value>,
     tags: sqlx::types::Json<Value>,
+    custom_tags: sqlx::types::Json<Value>,
 }
 
 async fn load_work_meta(app: &App, ids: &[i64]) -> Result<std::collections::HashMap<i64, WorkMeta>> {
@@ -204,14 +211,16 @@ async fn load_work_meta(app: &App, ids: &[i64]) -> Result<std::collections::Hash
     }
     let rows: Vec<WorkMeta> = sqlx::query_as(
         "SELECT w.id AS work_id, w.number, w.original_title, w.plot, w.release_date,
-                w.runtime_sec, st.name AS studio, se.name AS series, w.scores,
+                w.runtime_sec, st.name AS studio, se.name AS series, w.scores, w.is_favorite,
                 (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='poster' AND mi.position=0 AND mi.status='ready' LIMIT 1) AS poster_rev,
                 (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='thumb' AND mi.position=0 AND mi.status='ready' LIMIT 1) AS thumb_rev,
                 (SELECT revision FROM media_images mi WHERE mi.work_id=w.id AND mi.kind='preview_still' AND mi.position=0 AND mi.status='ready' LIMIT 1) AS preview_still_rev,
                 coalesce((SELECT jsonb_agg(jsonb_build_object('Name', a.name, 'Type', 'Actor') ORDER BY wa.position)
                           FROM work_actors wa JOIN actors a ON a.id=wa.actor_id WHERE wa.work_id=w.id), '[]'::jsonb) AS actors,
                 coalesce((SELECT jsonb_agg(t.name ORDER BY t.id)
-                          FROM work_tags wt JOIN tags t ON t.id=wt.tag_id WHERE wt.work_id=w.id), '[]'::jsonb) AS tags
+                          FROM work_tags wt JOIN tags t ON t.id=wt.tag_id WHERE wt.work_id=w.id), '[]'::jsonb) AS tags,
+                coalesce((SELECT jsonb_agg(ct.name ORDER BY wct.created_at, ct.id)
+                          FROM work_custom_tags wct JOIN custom_tags ct ON ct.id=wct.tag_id WHERE wct.work_id=w.id), '[]'::jsonb) AS custom_tags
          FROM media_works w
          LEFT JOIN studios st ON st.id = w.studio_id
          LEFT JOIN series se ON se.id = w.series_id
@@ -251,6 +260,7 @@ fn movie(app: &App, owner: &Owner, files: &[Source], meta: Option<&WorkMeta>, de
     let mut backdrop_tags: Vec<String> = Vec::new();
     let mut runtime_ticks = recent.runtime_ticks;
     if let Some(m) = meta {
+        user["IsFavorite"] = json!(m.is_favorite);
         if let Some(rev) = m.poster_rev.or(m.thumb_rev).or(m.preview_still_rev) {
             image_tags["Primary"] = json!(format!("p_{rev}"));
         }
@@ -289,6 +299,11 @@ fn movie(app: &App, owner: &Owner, files: &[Source], meta: Option<&WorkMeta>, de
         if let Some(arr) = m.tags.0.as_array() {
             if !arr.is_empty() {
                 value["Genres"] = json!(arr);
+            }
+        }
+        if let Some(arr) = m.custom_tags.0.as_array() {
+            if !arr.is_empty() {
+                value["Tags"] = json!(arr);
             }
         }
         if let Some(arr) = m.actors.0.as_array() {
@@ -364,6 +379,8 @@ async fn list(app: &App, owner: &Owner, force_resume: bool) -> Result<Value> {
         .filter(|s| !s.is_empty())
         .collect();
     let resume = force_resume || filters.contains("IsResumable");
+    let favorite_only = filters.contains("IsFavorite");
+    let tag_filter = q.get("Tags").map(str::trim).unwrap_or("");
     let played_filter: Option<bool> =
         if filters.contains("IsPlayed") && !filters.contains("IsUnplayed") {
             Some(true)
@@ -382,6 +399,12 @@ async fn list(app: &App, owner: &Owner, force_resume: bool) -> Result<Value> {
                 ORDER BY last_played_at DESC LIMIT 1
             ) h ON true
             WHERE w.publication_state='published'
+              AND (NOT $6 OR w.is_favorite)
+              AND ($7 = '' OR EXISTS (
+                  SELECT 1 FROM work_custom_tags wct
+                  JOIN custom_tags ct ON ct.id = wct.tag_id
+                  WHERE wct.work_id = w.id AND (ct.norm_key = lower($7) OR ct.name = $7)
+              ))
               AND EXISTS (SELECT 1 FROM playable_files WHERE work_id=w.id AND part_no=1)
               AND (NOT $1 OR (h.position_ticks>0 AND NOT h.is_played))
               AND ($5::boolean IS NULL OR (EXISTS (
@@ -412,6 +435,8 @@ async fn list(app: &App, owner: &Owner, force_resume: bool) -> Result<Value> {
     .bind(i64::from(start))
     .bind(i64::from(limit))
     .bind(played_filter)
+    .bind(favorite_only)
+    .bind(tag_filter)
     .fetch_one(&app.db)
     .await?;
     let files = sources(app, &page).await?;
@@ -513,4 +538,35 @@ async fn additional(
         .map(|s| s.part(&app, &owner))
         .collect();
     Ok(Json(json!({"Items":parts,"TotalRecordCount":parts.len()})))
+}
+
+async fn set_item_favorite(app: &App, item: &str, fav: bool) -> Result<Json<Value>> {
+    let work_id: i64 = item
+        .strip_prefix("work_")
+        .unwrap_or(item)
+        .parse()
+        .map_err(|_| BAD)?;
+    let updated: Option<bool> = sqlx::query_scalar(
+        "UPDATE media_works
+         SET is_favorite = $2,
+             favorited_at = CASE WHEN $2 THEN coalesce(favorited_at, now()) ELSE NULL END
+         WHERE id = $1
+         RETURNING is_favorite",
+    )
+    .bind(work_id)
+    .bind(fav)
+    .fetch_optional(&app.db)
+    .await?;
+    let Some(is_favorite) = updated else {
+        return Err(MISSING);
+    };
+    Ok(Json(json!({ "IsFavorite": is_favorite })))
+}
+
+async fn favorite_item(State(app): State<App>, Path((_, item)): Path<(String, String)>) -> Result<Json<Value>> {
+    set_item_favorite(&app, &item, true).await
+}
+
+async fn unfavorite_item(State(app): State<App>, Path((_, item)): Path<(String, String)>) -> Result<Json<Value>> {
+    set_item_favorite(&app, &item, false).await
 }
