@@ -1,20 +1,29 @@
 //! 播放触发视频动态预览 GIF 与静态封面图自动生成：
-//! - 仅在真实 GET 拉流时延迟错峰异步触发，不阻塞 302 起播
-//! - 全局并发槽位为 1，并限制 ffmpeg 线程，保护 NAS CPU/内存
-//! - 严格复用同一客户端 User-Agent 访问 115 / AList 直链
+//! - 仅在播放暂停/结束释放 CDN 连接后触发，不与正片拉流抢占 115 频控额度
+//! - 内置本地回环 Range 代理（reqwest / rustls）+ 分片内存缓存（2 MiB 块，单任务最多缓存 32 MiB），
+//!   避免多个切片重复向 115 拉取 moov 头部，大幅降低请求密度
+//! - 全局并发槽位为 1，限 2 线程，遇 115 pmt / 403 自动长冷却
 
 use crate::{images, net, App};
 use anyhow::{ensure, Context, Result};
 use moka::future::Cache;
+use reqwest::{header, Client, Url};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::{oneshot, Mutex, Semaphore},
+};
 use uuid::Uuid;
+
+const BRIDGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CACHED_CHUNKS: usize = 16;
 
 static PREVIEW_SEMAPHORE: Semaphore = Semaphore::const_new(1);
 static IN_FLIGHT: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
@@ -28,7 +37,7 @@ fn cooldown() -> &'static Cache<i64, ()> {
     COOLDOWN.get_or_init(|| {
         Cache::builder()
             .max_capacity(4096)
-            .time_to_live(Duration::from_secs(600))
+            .time_to_live(Duration::from_secs(300))
             .build()
     })
 }
@@ -69,6 +78,8 @@ pub(crate) fn maybe_generate(
     logical_path: String,
     ua: String,
     runtime_ticks: Option<i64>,
+    size_bytes: Option<i64>,
+    delay_secs: u64,
 ) {
     tokio::spawn(async move {
         let cfg = net::load_config(&app.db).await.unwrap_or_default();
@@ -102,8 +113,9 @@ pub(crate) fn maybe_generate(
         }
         let _flight = FlightGuard(work_id);
 
-        // 错开开播瞬间的首包缓冲，避免在低带宽 NAS 上抢占正片起播流量。
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        if delay_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        }
 
         let Ok(_permit) = PREVIEW_SEMAPHORE.acquire().await else {
             return;
@@ -113,8 +125,14 @@ pub(crate) fn maybe_generate(
         }
         cooldown().insert(work_id, ()).await;
 
-        if let Err(err) = generate_for_work(&app, work_id, &logical_path, &ua, runtime_ticks).await {
-            eprintln!("preview generation skipped for work_{work_id}: {err:#}");
+        if let Err(err) =
+            generate_for_work(&app, work_id, &logical_path, &ua, runtime_ticks, size_bytes).await
+        {
+            let msg = format!("{err:#}");
+            if msg.contains("403") || msg.contains("pmt") {
+                app.alist.invalidate(logical_path).await;
+            }
+            eprintln!("preview generation skipped for work_{work_id}: {msg}");
         }
     });
 }
@@ -135,19 +153,44 @@ async fn generate_for_work(
     logical_path: &str,
     ua: &str,
     runtime_ticks: Option<i64>,
+    size_bytes: Option<i64>,
 ) -> Result<()> {
     let url = app.alist.resolve(logical_path, ua).await?;
+    let db_runtime_sec: Option<i32> =
+        sqlx::query_scalar("SELECT runtime_sec FROM media_works WHERE id=$1")
+            .bind(work_id)
+            .fetch_optional(&app.db)
+            .await?
+            .flatten();
     let hinted_sec = runtime_ticks
         .filter(|t| *t > 0)
-        .map(|t| t as f64 / 10_000_000.0);
+        .map(|t| t as f64 / 10_000_000.0)
+        .or_else(|| db_runtime_sec.filter(|s| *s > 0).map(f64::from));
+    let known_size = size_bytes.filter(|s| *s > 0).map(|s| s as u64);
 
-    let url_clone = url.clone();
-    let ua_clone = ua.to_owned();
-    let work_dir = std::env::temp_dir().join(format!("rx_amane_preview_{}_{}", work_id, Uuid::new_v4().simple()));
+    let bridge = start_range_bridge(&url, ua, known_size).await?;
+    let bridge_url = bridge.local_url.clone();
+    let bridge_err = bridge.last_error.clone();
+    let work_dir = std::env::temp_dir().join(format!(
+        "rx_amane_preview_{}_{}",
+        work_id,
+        Uuid::new_v4().simple()
+    ));
     let result = tokio::task::spawn_blocking(move || {
-        render_preview_files(&work_dir, &url_clone, &ua_clone, hinted_sec)
+        render_preview_files(&work_dir, &bridge_url, hinted_sec)
     })
-    .await??;
+    .await?;
+    let upstream_err = bridge_err.lock().await.clone();
+    drop(bridge);
+    let result = match result {
+        Ok(r) => r,
+        Err(err) => {
+            if let Some(up) = upstream_err {
+                anyhow::bail!("{err:#}（上游桥接错误: {up}）");
+            }
+            return Err(err);
+        }
+    };
 
     let gif_img = images::store_cached_bytes(&result.gif_bytes, "preview", "gif", "image/gif")
         .await
@@ -183,6 +226,261 @@ async fn generate_for_work(
         .await?;
     }
     tx.commit().await?;
+    Ok(())
+}
+
+struct BridgeHandle {
+    local_url: String,
+    last_error: Arc<Mutex<Option<String>>>,
+    _shutdown: oneshot::Sender<()>,
+}
+
+struct BridgeState {
+    client: Client,
+    upstream_url: String,
+    ua: String,
+    total_size: u64,
+    last_error: Arc<Mutex<Option<String>>>,
+    chunks: Mutex<HashMap<u64, Arc<Vec<u8>>>>,
+    fetch_lock: Mutex<()>,
+    last_fetch: Mutex<Option<Instant>>,
+}
+
+fn parse_total_from_content_range(val: &str) -> Option<u64> {
+    let (_, total_part) = val.rsplit_once('/')?;
+    total_part.trim().parse::<u64>().ok().filter(|n| *n > 0)
+}
+
+async fn start_range_bridge(
+    upstream_url: &str,
+    ua: &str,
+    known_size: Option<u64>,
+) -> Result<BridgeHandle> {
+    let client = Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(25))
+        .build()?;
+
+    let total_size = if let Some(sz) = known_size.filter(|n| *n > 0) {
+        sz
+    } else {
+        let mut req = client.get(upstream_url).header(header::RANGE, "bytes=0-0");
+        if !ua.is_empty() {
+            req = req.header(header::USER_AGENT, ua);
+        }
+        let probe = req.send().await.context("探测上游直链失败")?;
+        let status = probe.status();
+        let host = Url::parse(upstream_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "upstream".to_owned());
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            let body = probe.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "上游 {host} 探测失败 (HTTP {}): {}",
+                status.as_u16(),
+                body.chars().take(180).collect::<String>()
+            );
+        }
+        probe
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_total_from_content_range)
+            .or_else(|| {
+                probe
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|n| *n > 0)
+            })
+            .context("上游未返回文件总长度")?
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let local_url = format!("http://127.0.0.1:{port}/video.mp4");
+    let (tx, mut rx) = oneshot::channel();
+    let last_error = Arc::new(Mutex::new(None));
+    let state = Arc::new(BridgeState {
+        client,
+        upstream_url: upstream_url.to_owned(),
+        ua: ua.to_owned(),
+        total_size,
+        last_error: last_error.clone(),
+        chunks: Mutex::new(HashMap::new()),
+        fetch_lock: Mutex::new(()),
+        last_fetch: Mutex::new(None),
+    });
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = handle_bridge_conn(stream, st.clone()).await {
+                            *st.last_error.lock().await = Some(err.to_string());
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(BridgeHandle {
+        local_url,
+        last_error,
+        _shutdown: tx,
+    })
+}
+
+async fn get_cached_chunk(state: &BridgeState, chunk_idx: u64) -> Result<Arc<Vec<u8>>> {
+    if let Some(hit) = state.chunks.lock().await.get(&chunk_idx).cloned() {
+        return Ok(hit);
+    }
+    let _guard = state.fetch_lock.lock().await;
+    if let Some(hit) = state.chunks.lock().await.get(&chunk_idx).cloned() {
+        return Ok(hit);
+    }
+
+    // 控制对上游 CDN 的请求密度，降低 115 pmt 限频触发概率。
+    {
+        let mut last = state.last_fetch.lock().await;
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            let gap = Duration::from_millis(400);
+            if elapsed < gap {
+                tokio::time::sleep(gap - elapsed).await;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+
+    let c_start = chunk_idx * BRIDGE_CHUNK_BYTES;
+    let c_end = ((chunk_idx + 1) * BRIDGE_CHUNK_BYTES - 1).min(state.total_size - 1);
+    let mut req = state
+        .client
+        .get(&state.upstream_url)
+        .header(header::RANGE, format!("bytes={c_start}-{c_end}"));
+    if !state.ua.is_empty() {
+        req = req.header(header::USER_AGENT, &state.ua);
+    }
+    let resp = req.send().await?;
+    let st = resp.status();
+    if !st.is_success() && st != reqwest::StatusCode::PARTIAL_CONTENT {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "上游分片 bytes={c_start}-{c_end} 返回 HTTP {}: {}",
+            st.as_u16(),
+            body.chars().take(160).collect::<String>()
+        );
+    }
+    let data = Arc::new(resp.bytes().await?.to_vec());
+    {
+        let mut map = state.chunks.lock().await;
+        if map.len() < MAX_CACHED_CHUNKS {
+            map.insert(chunk_idx, data.clone());
+        }
+    }
+    Ok(data)
+}
+
+async fn handle_bridge_conn(mut stream: TcpStream, state: Arc<BridgeState>) -> Result<()> {
+    let (reader, mut writer) = stream.split();
+    let mut buf = BufReader::new(reader);
+    let mut request_line = String::new();
+    if buf.read_line(&mut request_line).await? == 0 {
+        return Ok(());
+    }
+    let is_head = request_line.starts_with("HEAD ");
+    let mut range_header: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        let n = buf.read_line(&mut line).await?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                range_header = Some(v.trim().to_owned());
+            }
+        }
+    }
+
+    let total = state.total_size;
+    let parsed_range = range_header
+        .as_deref()
+        .and_then(|r| r.strip_prefix("bytes="))
+        .and_then(|spec| {
+            let (s_str, e_str) = spec.split_once('-')?;
+            if s_str.trim().is_empty() {
+                let suffix = e_str.trim().parse::<u64>().ok()?;
+                let start = total.saturating_sub(suffix);
+                Some((start, total - 1))
+            } else {
+                let start = s_str.trim().parse::<u64>().ok()?;
+                let end = e_str
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .unwrap_or(total - 1)
+                    .min(total - 1);
+                Some((start, end))
+            }
+        });
+
+    let (status_line, start, end, include_cr) = if let Some((s, e)) = parsed_range {
+        if s >= total || s > e {
+            let hdr = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = writer.write_all(hdr.as_bytes()).await;
+            return Ok(());
+        }
+        ("HTTP/1.1 206 Partial Content", s, e, true)
+    } else {
+        ("HTTP/1.1 200 OK", 0, total - 1, false)
+    };
+
+    let len = end - start + 1;
+    let mut head = format!(
+        "{status_line}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\n"
+    );
+    if include_cr {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    writer.write_all(head.as_bytes()).await?;
+    if is_head {
+        return Ok(());
+    }
+
+    let mut pos = start;
+    while pos <= end {
+        let chunk_idx = pos / BRIDGE_CHUNK_BYTES;
+        let chunk_base = chunk_idx * BRIDGE_CHUNK_BYTES;
+        let data = get_cached_chunk(&state, chunk_idx).await?;
+        let offset_in_chunk = (pos - chunk_base) as usize;
+        if offset_in_chunk >= data.len() {
+            break;
+        }
+        let max_take = (end - pos + 1) as usize;
+        let avail = &data[offset_in_chunk..(offset_in_chunk + max_take).min(data.len())];
+        if avail.is_empty() {
+            break;
+        }
+        if writer.write_all(avail).await.is_err() {
+            return Ok(());
+        }
+        pos += avail.len() as u64;
+    }
     Ok(())
 }
 
@@ -234,9 +532,9 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::
     })
 }
 
-fn probe_duration(url: &str, ua: &str) -> Option<f64> {
+fn probe_duration(url: &str) -> Option<f64> {
     let mut cmd = Command::new("ffprobe");
-    cmd.args(["-v", "error", "-user_agent", ua]);
+    cmd.args(["-v", "error", "-icy", "0"]);
     cmd.args([
         "-show_entries",
         "format=duration",
@@ -255,10 +553,49 @@ fn probe_duration(url: &str, ua: &str) -> Option<f64> {
         .filter(|d| d.is_finite() && *d > 0.0)
 }
 
+fn extract_remote_clip(
+    url: &str,
+    start: f64,
+    len: f64,
+    clip_path: &Path,
+) -> std::result::Result<(), String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "2",
+        "-icy",
+        "0",
+        "-ss",
+        &format!("{start:.2}"),
+        "-t",
+        &format!("{len:.2}"),
+        "-i",
+        url,
+        "-an",
+        "-sn",
+        "-dn",
+        "-vf",
+        "fps=10,scale=480:-2:flags=lanczos,setsar=1",
+        "-c:v",
+        "ffv1",
+        clip_path.to_str().unwrap_or_default(),
+    ]);
+    match run_command_with_timeout(cmd, Duration::from_secs(30)) {
+        Ok(out) if out.status.success() && clip_path.metadata().is_ok_and(|m| m.len() > 0) => {
+            Ok(())
+        }
+        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn render_preview_files(
     work_dir: &Path,
     url: &str,
-    ua: &str,
     hinted_sec: Option<f64>,
 ) -> Result<RenderedPreview> {
     struct TempDirGuard(PathBuf);
@@ -270,37 +607,53 @@ fn render_preview_files(
     std::fs::create_dir_all(work_dir)?;
     let _cleanup = TempDirGuard(work_dir.to_path_buf());
 
-    let duration_sec = probe_duration(url, ua).or(hinted_sec);
+    let duration_sec = hinted_sec
+        .filter(|d| *d > 1.0)
+        .or_else(|| probe_duration(url));
     let segments = compute_preview_segments(duration_sec.unwrap_or(60.0));
+
+    let mut clips: Vec<PathBuf> = Vec::new();
+    let mut last_err = String::new();
+    for (idx, (start, len)) in segments.iter().enumerate() {
+        let clip_path = work_dir.join(format!("clip_{idx}.mkv"));
+        match extract_remote_clip(url, *start, *len, &clip_path) {
+            Ok(()) => clips.push(clip_path),
+            Err(err) => {
+                let _ = std::fs::remove_file(&clip_path);
+                last_err = err;
+            }
+        }
+    }
+    ensure!(
+        !clips.is_empty(),
+        "ffmpeg 抽帧失败: {}",
+        if last_err.is_empty() {
+            "未获取到任何视频切片"
+        } else {
+            &last_err
+        }
+    );
+
     let gif_path = work_dir.join("preview.gif");
     let jpg_path = work_dir.join("still.jpg");
+    let n = clips.len();
+    let mid_idx = n / 2;
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-threads", "2"]);
-    for (start, len) in &segments {
-        cmd.args([
-            "-user_agent",
-            ua,
-            "-ss",
-            &format!("{start:.2}"),
-            "-t",
-            &format!("{len:.2}"),
-            "-i",
-            url,
-        ]);
+    for clip in &clips {
+        cmd.args(["-i", clip.to_str().context("无效切片路径")?]);
     }
 
-    let n = segments.len();
-    let mid_idx = n / 2;
     let mut filter = String::new();
     for i in 0..n {
         if i == mid_idx {
             filter.push_str(&format!(
-                "[{i}:v]split[m_gif_{i}][m_jpg_{i}];[m_gif_{i}]fps=10,scale=360:-2:flags=lanczos,setsar=1[v{i}];[m_jpg_{i}]scale=480:-2:flags=lanczos,setsar=1,thumbnail=n=10[jpgout];"
+                "[{i}:v]split[m_gif_{i}][m_jpg_{i}];[m_gif_{i}]scale=360:-2:flags=lanczos,setsar=1[v{i}];[m_jpg_{i}]thumbnail=n=10[jpgout];"
             ));
         } else {
             filter.push_str(&format!(
-                "[{i}:v]fps=10,scale=360:-2:flags=lanczos,setsar=1[v{i}];"
+                "[{i}:v]scale=360:-2:flags=lanczos,setsar=1[v{i}];"
             ));
         }
     }
@@ -328,10 +681,10 @@ fn render_preview_files(
         jpg_path.to_str().context("无效临时路径")?,
     ]);
 
-    let out = run_command_with_timeout(cmd, Duration::from_secs(60))?;
+    let out = run_command_with_timeout(cmd, Duration::from_secs(45))?;
     ensure!(
         out.status.success(),
-        "ffmpeg 执行失败: {}",
+        "ffmpeg 合成预览失败: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
     let gif_bytes = std::fs::read(&gif_path)?;
@@ -344,13 +697,12 @@ fn render_preview_files(
     })
 }
 
-/// 仅供 `ffmpeg` 线程检查编译可见性，确保 Arc 持有者不产生警告。
 fn _assert_sync<T: Send + Sync>() {}
 const _: fn() = _assert_sync::<Arc<()>>;
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_preview_segments, render_preview_files};
+    use super::{compute_preview_segments, render_preview_files, start_range_bridge};
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -374,15 +726,18 @@ mod tests {
         assert!((long[2].0 - 2808.0).abs() < 1.0);
     }
 
-    #[test]
-    fn renders_gif_and_static_jpg_preserving_user_agent() {
+    #[tokio::test]
+    async fn renders_gif_and_static_jpg_via_range_bridge_preserving_user_agent() {
         let Ok(check) = Command::new("ffmpeg").arg("-version").output() else {
             return;
         };
         if !check.status.success() {
             return;
         }
-        let tmp = std::env::temp_dir().join(format!("rx_amane_test_{}", uuid::Uuid::new_v4().simple()));
+        let tmp = std::env::temp_dir().join(format!(
+            "rx_amane_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::create_dir_all(&tmp).unwrap();
         let mp4_path = tmp.join("sample.mp4");
         let gen = Command::new("ffmpeg")
@@ -400,6 +755,7 @@ mod tests {
             .unwrap();
         assert!(gen.status.success(), "sample mp4 generation failed");
         let mp4_bytes = std::fs::read(&mp4_path).unwrap();
+        let mp4_len = mp4_bytes.len() as u64;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -412,7 +768,10 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    if !req.to_ascii_lowercase().contains(&format!("user-agent: {}", expected_ua.to_ascii_lowercase())) {
+                    if !req
+                        .to_ascii_lowercase()
+                        .contains(&format!("user-agent: {}", expected_ua.to_ascii_lowercase()))
+                    {
                         let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
                         return;
                     }
@@ -425,7 +784,9 @@ mod tests {
                             None
                         }
                     });
-                    if let Some(spec) = range.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned)) {
+                    if let Some(spec) =
+                        range.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned))
+                    {
                         let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
                         let start = s_str.parse::<usize>().unwrap_or(0).min(total.saturating_sub(1));
                         let end = e_str
@@ -451,9 +812,19 @@ mod tests {
             }
         });
 
+        let upstream_url = format!("http://127.0.0.1:{port}/sample.mp4");
+        let bridge = start_range_bridge(&upstream_url, expected_ua, Some(mp4_len))
+            .await
+            .unwrap();
+        let bridge_url = bridge.local_url.clone();
         let work_dir = tmp.join("out");
-        let url = format!("http://127.0.0.1:{port}/sample.mp4");
-        let rendered = render_preview_files(&work_dir, &url, expected_ua, None).unwrap();
+        let rendered = tokio::task::spawn_blocking(move || {
+            render_preview_files(&work_dir, &bridge_url, None)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        drop(bridge);
         assert!(rendered.gif_bytes.starts_with(b"GIF8"));
         assert!(rendered.jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(rendered.duration_sec.unwrap_or(0.0) >= 15.0);

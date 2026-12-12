@@ -27,7 +27,7 @@ pub fn routes() -> Router<App> {
         .route("/Playback/BitrateTest", get(bitrate_test).head(bitrate_test))
         .route("/Sessions/Playing", post(progress))
         .route("/Sessions/Playing/Progress", post(progress))
-        .route("/Sessions/Playing/Stopped", post(progress))
+        .route("/Sessions/Playing/Stopped", post(stopped))
 }
 
 fn prewarm(app: &App, path: String, ua: String) -> tokio::task::JoinHandle<()> {
@@ -156,13 +156,6 @@ async fn deliver(app: &App, owner: Owner, file: Source, method: Method) -> Resul
         .resolve(&file.logical_path, &owner.ua)
         .await
         .map_err(|_| UPSTREAM)?;
-    crate::preview::maybe_generate(
-        app.clone(),
-        file.work_id,
-        file.logical_path,
-        owner.ua,
-        file.runtime_ticks,
-    );
     Response::builder()
         .status(StatusCode::FOUND)
         .header(header::LOCATION, url)
@@ -170,10 +163,21 @@ async fn deliver(app: &App, owner: Owner, file: Source, method: Method) -> Resul
         .map_err(|_| UPSTREAM)
 }
 
+async fn stopped(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+) -> Result<StatusCode> {
+    record_progress(app, owner, true).await
+}
+
 async fn progress(
     State(app): State<App>,
     Extension(owner): Extension<Owner>,
 ) -> Result<StatusCode> {
+    record_progress(app, owner, false).await
+}
+
+async fn record_progress(app: App, owner: Owner, on_stop: bool) -> Result<StatusCode> {
     let f = selected(&app, &owner, true).await?;
     let ticks = |key: &str| {
         owner
@@ -191,6 +195,17 @@ async fn progress(
     let runtime = ticks("RunTimeTicks")?
         .filter(|n| *n > 0)
         .or(f.runtime_ticks);
+    if on_stop {
+        crate::preview::maybe_generate(
+            app.clone(),
+            f.work_id,
+            f.logical_path.clone(),
+            owner.ua.clone(),
+            runtime,
+            f.size_bytes,
+            3,
+        );
+    }
     let fraction = runtime.map_or(0., |n| pos as f64 / n as f64);
     sqlx::query("INSERT INTO play_histories(user_id,version_id,part_no,file_id,position_ticks,runtime_ticks,is_played)
         VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id,version_id,part_no) DO UPDATE SET file_id=$4,
