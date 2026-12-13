@@ -206,6 +206,18 @@ async fn record_progress(app: App, owner: Owner, on_stop: bool) -> Result<Status
             3,
         );
     }
+    let item_id = f.item();
+    crate::auth::update_session_playback(
+        &app,
+        &owner,
+        Some(&item_id),
+        Some(&f.title),
+        runtime,
+        pos,
+        on_stop,
+        on_stop,
+    )
+    .await;
     let fraction = runtime.map_or(0., |n| pos as f64 / n as f64);
     sqlx::query("INSERT INTO play_histories(user_id,version_id,part_no,file_id,position_ticks,runtime_ticks,is_played)
         VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id,version_id,part_no) DO UPDATE SET file_id=$4,
@@ -261,10 +273,13 @@ mod tests {
         let owner = Owner {
             id: 1,
             token: "t".into(),
+            token_digest: "digest".into(),
             ua: "ua".into(),
             query: EmbyQuery::default(),
             name: "owner".into(),
             device: "dev".into(),
+            device_name: "Device".into(),
+            client_name: "Client".into(),
         };
         let resp = bitrate_test(Extension(owner), Method::HEAD).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);

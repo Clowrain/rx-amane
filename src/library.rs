@@ -56,7 +56,7 @@ pub struct Source {
     pub is_played: bool,
     last_played_at: Option<DateTime<Utc>>,
     label: String,
-    title: String,
+    pub title: String,
     number: String,
     parts: i32,
 }

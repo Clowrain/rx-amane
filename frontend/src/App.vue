@@ -17,7 +17,7 @@ import MediaDetailDrawer from './components/MediaDetailDrawer.vue'
 
 const toast = useToast()
 const currentUser = ref(null)
-const authChecking = ref(Boolean(getAdminToken()))
+const authChecking = ref(true)
 const authNotice = ref('')
 const activeTab = ref('overview')
 const mobileMenuOpen = ref(false)
@@ -114,12 +114,42 @@ function handleLoggedIn(user) {
   fetchOverview()
 }
 
+async function verifySession() {
+  authChecking.value = true
+  const token = getAdminToken()
+  if (!token) {
+    currentUser.value = null
+    authChecking.value = false
+    return
+  }
+  try {
+    const res = await adminApi.getMe()
+    if (!res?.user) {
+      clearAdminToken()
+      currentUser.value = null
+      return
+    }
+    handleLoggedIn({
+      Id: res.user.id,
+      Name: res.user.username,
+      is_administrator: res.user.is_administrator
+    })
+  } catch (error) {
+    clearAdminToken()
+    currentUser.value = null
+    if (error?.message) authNotice.value = error.message
+  } finally {
+    authChecking.value = false
+  }
+}
+
 async function handleLogout() {
   try {
-    await request('/Sessions/Logout', {})
+    await adminApi.logout()
+  } catch {
+    // 无论后端是否已过期，均确保本地清理登录状态
+  } finally {
     reset()
-  } catch (error) {
-    toast.error(error.message)
   }
 }
 
@@ -135,21 +165,13 @@ function handleGlobalKeydown(event) {
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
   window.addEventListener('keydown', handleGlobalKeydown)
-  setUnauthorizedHandler(() => {
+  setUnauthorizedHandler((msg) => {
     reset()
-    authNotice.value = '登录已失效，请重新登录'
+    authNotice.value = msg || '登录已失效，请重新登录'
   })
-  if (!getAdminToken()) return
-  try {
-    const [session] = await request('/Sessions')
-    handleLoggedIn({ Name: session.UserName, Id: session.UserId })
-  } catch (error) {
-    authNotice.value = error.message
-  } finally {
-    authChecking.value = false
-  }
+  verifySession()
 })
 onUnmounted(() => {
   clearTimeout(timer)

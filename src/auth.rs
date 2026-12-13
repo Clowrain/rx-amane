@@ -1,22 +1,27 @@
-use crate::{App, Error, Result, BAD, DENIED};
+use crate::{App, BAD, DENIED};
 use axum::{
-    extract::{Path, Request, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Extension, Json,
 };
+use chrono::{DateTime, Utc};
 use ring::{
     digest::{digest, SHA256},
     pbkdf2,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, num::NonZeroU32};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    num::NonZeroU32,
+    time::Duration,
+};
 use uuid::Uuid;
 
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
-const UNAUTHORIZED: Error = Error(StatusCode::UNAUTHORIZED);
 
 pub async fn initialize(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -52,13 +57,35 @@ pub async fn initialize(
 }
 
 #[derive(Clone)]
+pub struct CachedToken {
+    pub user_id: i64,
+    pub username: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub client_name: String,
+}
+
+#[derive(Clone)]
+pub struct ActiveSession {
+    pub last_activity: DateTime<Utc>,
+    pub now_playing_item_id: Option<String>,
+    pub now_playing_name: Option<String>,
+    pub now_playing_runtime_ticks: Option<i64>,
+    pub position_ticks: i64,
+    pub is_paused: bool,
+}
+
+#[derive(Clone)]
 pub struct Owner {
     pub id: i64,
     pub token: String,
+    pub token_digest: String,
     pub ua: String,
     pub query: EmbyQuery,
     pub name: String,
     pub device: String,
+    pub device_name: String,
+    pub client_name: String,
 }
 
 #[derive(Clone, Default)]
@@ -77,7 +104,7 @@ impl EmbyQuery {
         self.0.get(&key(k)).map(String::as_str)
     }
 
-    fn add(&mut self, k: &str, v: &str) -> Result<()> {
+    fn add(&mut self, k: &str, v: &str) -> crate::Result<()> {
         if v.is_empty() {
             return Ok(());
         }
@@ -96,6 +123,32 @@ impl EmbyQuery {
         Ok(())
     }
 }
+
+fn token_digest_bytes(token: &str) -> Vec<u8> {
+    digest(&SHA256, token.as_bytes()).as_ref().to_vec()
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    data_encoding::HEXLOWER.encode(bytes)
+}
+
+fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(',').next())
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| peer.map(|address| address.ip().to_string()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 fn extract_emby_auth_field(auth_header: &str, key: &str) -> Option<String> {
     let bytes = auth_header.as_bytes();
     let mut start = 0;
@@ -156,8 +209,9 @@ fn extract_emby_auth_field(auth_header: &str, key: &str) -> Option<String> {
     }
     None
 }
+
 pub(super) fn extract_emby_token(headers: &HeaderMap, api_key: Option<&str>) -> Option<String> {
-    for key in ["x-emby-token", "x-mediabrowser-token"] {
+    for key in ["x-emby-token", "x-mediabrowser-token", "x-admin-token"] {
         if let Some(t) = headers
             .get(key)
             .and_then(|v| v.to_str().ok())
@@ -190,43 +244,185 @@ pub(super) fn extract_emby_token(headers: &HeaderMap, api_key: Option<&str>) -> 
         .map(str::to_owned)
 }
 
+async fn invalidate_token_caches(app: &App, digests: &[Vec<u8>]) {
+    for raw in digests {
+        let hex = digest_hex(raw);
+        app.token_cache.invalidate(&hex).await;
+        app.token_touch_debounce.invalidate(&hex).await;
+        app.client_capabilities.invalidate(&hex).await;
+        app.active_sessions.invalidate(&hex).await;
+    }
+}
+
+pub(crate) async fn update_session_playback(
+    app: &App,
+    owner: &Owner,
+    item_id: Option<&str>,
+    item_name: Option<&str>,
+    runtime_ticks: Option<i64>,
+    position_ticks: i64,
+    is_paused: bool,
+    stopped: bool,
+) {
+    let existing = app.active_sessions.get(&owner.token_digest).await;
+    let next = if let Some(mut s) = existing {
+        s.last_activity = Utc::now();
+        if stopped {
+            s.now_playing_item_id = None;
+            s.now_playing_name = None;
+            s.now_playing_runtime_ticks = None;
+            s.position_ticks = 0;
+            s.is_paused = false;
+        } else {
+            if let Some(id) = item_id {
+                s.now_playing_item_id = Some(id.to_owned());
+            }
+            if let Some(name) = item_name {
+                s.now_playing_name = Some(name.to_owned());
+            }
+            if runtime_ticks.is_some() {
+                s.now_playing_runtime_ticks = runtime_ticks;
+            }
+            s.position_ticks = position_ticks;
+            s.is_paused = is_paused;
+        }
+        s
+    } else {
+        ActiveSession {
+            last_activity: Utc::now(),
+            now_playing_item_id: if stopped { None } else { item_id.map(str::to_owned) },
+            now_playing_name: if stopped { None } else { item_name.map(str::to_owned) },
+            now_playing_runtime_ticks: if stopped { None } else { runtime_ticks },
+            position_ticks: if stopped { 0 } else { position_ticks },
+            is_paused: !stopped && is_paused,
+        }
+    };
+    app.active_sessions
+        .insert(owner.token_digest.clone(), next)
+        .await;
+}
+
+pub fn spawn_cleanup(app: App) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ticks = 0u64;
+        loop {
+            interval.tick().await;
+            ticks = ticks.wrapping_add(1);
+            app.token_cache.run_pending_tasks().await;
+            app.token_touch_debounce.run_pending_tasks().await;
+            app.failed_login_attempts.run_pending_tasks().await;
+            app.client_capabilities.run_pending_tasks().await;
+            app.active_sessions.run_pending_tasks().await;
+            app.sessions.run_pending_tasks().await;
+            if ticks % 60 == 0 {
+                let _ = sqlx::query(
+                    "DELETE FROM access_tokens
+                     WHERE (revoked_at IS NOT NULL AND revoked_at < now() - interval '7 days')
+                        OR last_used_at < now() - interval '90 days'",
+                )
+                .execute(&app.db)
+                .await;
+            }
+        }
+    });
+}
+
 pub async fn authorize(
     State(app): State<App>,
     Path(params): Path<HashMap<String, String>>,
     mut req: Request,
     next: Next,
-) -> Result<Response> {
+) -> std::result::Result<Response, Response> {
     let mut query = EmbyQuery::default();
     for (k, v) in url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()) {
-        query.add(&k, &v)?;
+        query.add(&k, &v).map_err(|e| e.into_response())?;
     }
-    let token = extract_emby_token(req.headers(), query.get("apikey")).ok_or(UNAUTHORIZED)?;
-    let (id,name,device):(i64,String,String)=sqlx::query_as(
-        "UPDATE access_tokens t SET last_used_at=now() FROM users u
-         WHERE t.user_id=u.id AND digest=$1 AND revoked_at IS NULL RETURNING u.id,u.username,t.device")
-        .bind(digest(&SHA256,token.as_bytes()).as_ref()).fetch_optional(&app.db).await?.ok_or(UNAUTHORIZED)?;
+    let token = extract_emby_token(req.headers(), query.get("apikey")).ok_or_else(|| {
+        (StatusCode::UNAUTHORIZED, "缺少访问令牌，请先登录").into_response()
+    })?;
+    let digest_raw = token_digest_bytes(&token);
+    let digest_key = digest_hex(&digest_raw);
+
+    let cached = app
+        .token_cache
+        .try_get_with(digest_key.clone(), async {
+            let row: Option<(i64, String, String, String, String)> = sqlx::query_as(
+                "SELECT u.id, u.username, t.device, t.device_name, t.client_name
+                 FROM access_tokens t
+                 JOIN users u ON u.id = t.user_id
+                 WHERE t.digest = $1 AND t.revoked_at IS NULL",
+            )
+            .bind(&digest_raw)
+            .fetch_optional(&app.db)
+            .await?;
+            let Some((user_id, username, device_id, device_name, client_name)) = row else {
+                return Err(sqlx::Error::RowNotFound);
+            };
+            Ok::<_, sqlx::Error>(CachedToken {
+                user_id,
+                username,
+                device_id,
+                device_name,
+                client_name,
+            })
+        })
+        .await
+        .map_err(|error| {
+            if matches!(error.as_ref(), sqlx::Error::RowNotFound) {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "登录凭证无效或已过期，请重新登录",
+                )
+                    .into_response()
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+            }
+        })?;
+
+    if app.token_touch_debounce.get(&digest_key).await.is_none() {
+        app.token_touch_debounce
+            .insert(digest_key.clone(), ())
+            .await;
+        let db = app.db.clone();
+        let raw_clone = digest_raw.clone();
+        tokio::spawn(async move {
+            let _ = sqlx::query(
+                "UPDATE access_tokens SET last_used_at = now()
+                 WHERE digest = $1 AND last_used_at < now() - interval '5 minutes'",
+            )
+            .bind(&raw_clone)
+            .execute(&db)
+            .await;
+        });
+    }
+
     if let Some(user) = params.get("user") {
-        query.add("userid", user)?;
+        query.add("userid", user).map_err(|e| e.into_response())?;
     }
     for k in ["item", "source"] {
         if let Some(value) = params.get(k) {
-            query.add(
-                if k == "item" {
-                    "itemid"
-                } else {
-                    "mediasourceid"
-                },
-                value,
-            )?;
+            query
+                .add(
+                    if k == "item" {
+                        "itemid"
+                    } else {
+                        "mediasourceid"
+                    },
+                    value,
+                )
+                .map_err(|e| e.into_response())?;
         }
     }
     // 播放器可把同一组参数放在请求体或查询串，冲突时不能切换归属。
     if req.method() == axum::http::Method::POST {
         let body = axum::body::to_bytes(std::mem::take(req.body_mut()), 2 * 1024 * 1024)
             .await
-            .map_err(|_| BAD)?;
+            .map_err(|_| BAD.into_response())?;
         if !body.is_empty() {
-            let payload: Value = serde_json::from_slice(&body).map_err(|_| BAD)?;
+            let payload: Value =
+                serde_json::from_slice(&body).map_err(|_| BAD.into_response())?;
             if let Some(obj) = payload.as_object() {
                 for (k, v) in obj {
                     if v.is_null()
@@ -244,11 +440,13 @@ pub async fn authorize(
                         continue;
                     }
                     if let Some(s) = v.as_str() {
-                        query.add(k, s)?
+                        query.add(k, s).map_err(|e| e.into_response())?;
                     } else if v.is_number() || v.is_boolean() {
-                        query.add(k, &v.to_string())?
+                        query
+                            .add(k, &v.to_string())
+                            .map_err(|e| e.into_response())?;
                     } else {
-                        return Err(BAD);
+                        return Err(BAD.into_response());
                     }
                 }
             }
@@ -257,9 +455,9 @@ pub async fn authorize(
     }
     if query
         .get("userid")
-        .is_some_and(|user| user != id.to_string())
+        .is_some_and(|user| user != cached.user_id.to_string())
     {
-        return Err(DENIED);
+        return Err(DENIED.into_response());
     }
     let ua = req
         .headers()
@@ -269,12 +467,55 @@ pub async fn authorize(
         .filter(|u| !u.is_empty())
         .unwrap_or("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
         .to_owned();
+
+    let (req_device_id, req_device_name, req_client_name) =
+        parse_emby_client_identity(req.headers());
+    let device = if cached.device_id.is_empty() {
+        req_device_id
+    } else {
+        cached.device_id
+    };
+    let device_name = if cached.device_name.is_empty() {
+        req_device_name
+    } else {
+        cached.device_name
+    };
+    let client_name = if cached.client_name.is_empty() {
+        req_client_name
+    } else {
+        cached.client_name
+    };
+
+    if let Some(mut session) = app.active_sessions.get(&digest_key).await {
+        session.last_activity = Utc::now();
+        app.active_sessions
+            .insert(digest_key.clone(), session)
+            .await;
+    } else {
+        app.active_sessions
+            .insert(
+                digest_key.clone(),
+                ActiveSession {
+                    last_activity: Utc::now(),
+                    now_playing_item_id: None,
+                    now_playing_name: None,
+                    now_playing_runtime_ticks: None,
+                    position_ticks: 0,
+                    is_paused: false,
+                },
+            )
+            .await;
+    }
+
     req.extensions_mut().insert(Owner {
-        id,
-        name,
+        id: cached.user_id,
+        name: cached.username,
         device,
+        device_name,
+        client_name,
         ua,
         token,
+        token_digest: digest_key,
         query,
     });
     Ok(next.run(req).await)
@@ -331,6 +572,18 @@ fn local_address(headers: &HeaderMap) -> String {
 pub async fn ping() -> &'static str {
     "Emby Server"
 }
+
+pub async fn info_public(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
+    Json(json!({
+        "Id": app.server_id,
+        "ServerName": "rx-amane",
+        "Version": "4.8.8.0",
+        "OperatingSystem": std::env::consts::OS,
+        "LocalAddress": local_address(&headers),
+        "StartupWizardCompleted": true
+    }))
+}
+
 pub async fn info(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
     Json(json!({
         "Id": app.server_id,
@@ -342,35 +595,74 @@ pub async fn info(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
         "IsShuttingDown": false,
         "SupportsLibraryMonitor": true,
         "CanSelfRestart": false,
+        "CanLaunchWebBrowser": false,
+        "SupportsAutoRunAtStartup": false,
+        "HasUpdateAvailable": false,
+        "EncoderLocationType": "System",
         "StartupWizardCompleted": true
     }))
 }
 
 #[derive(Deserialize)]
 pub struct Credentials {
-    #[serde(rename = "Username")]
+    #[serde(rename = "Username", alias = "username")]
     username: String,
-    #[serde(rename = "Pw", default)]
+    #[serde(rename = "Pw", alias = "password", default)]
     password: String,
 }
 
 fn user(id: i64, name: &str, app: &App) -> Value {
-    json!({"Id":id.to_string(),"Name":name,"ServerId":app.server_id,"HasPassword":true,"HasConfiguredPassword":true,"Policy":{"IsAdministrator":true,"EnableMediaPlayback":true}})
-}
-
-fn session(id: i64, name: &str, device: &str, client: &str) -> Value {
     json!({
-        "Id": format!("{device}:{id}"),
-        "UserId": id.to_string(),
-        "UserName": name,
-        "Client": client,
-        "DeviceId": device,
-        "DeviceName": device,
-        "SupportsRemoteControl": false
+        "Id": id.to_string(),
+        "Name": name,
+        "ServerId": app.server_id,
+        "HasPassword": true,
+        "HasConfiguredPassword": true,
+        "EnableAutoLogin": false,
+        "Policy": {"IsAdministrator": true, "EnableMediaPlayback": true}
     })
 }
 
-fn parse_client_identity(headers: &HeaderMap) -> (String, String) {
+fn session_json(
+    id: i64,
+    name: &str,
+    device_id: &str,
+    device_name: &str,
+    client_name: &str,
+    active: Option<&ActiveSession>,
+    is_active: bool,
+) -> Value {
+    let mut obj = json!({
+        "Id": format!("{device_id}:{id}"),
+        "UserId": id.to_string(),
+        "UserName": name,
+        "Client": client_name,
+        "DeviceId": device_id,
+        "DeviceName": device_name,
+        "SupportsRemoteControl": false,
+        "IsActive": is_active
+    });
+    if let Some(s) = active {
+        obj["LastActivityDate"] = json!(s.last_activity);
+        if let Some(item_id) = &s.now_playing_item_id {
+            obj["NowPlayingItem"] = json!({
+                "Id": item_id,
+                "Name": s.now_playing_name.as_deref().unwrap_or(""),
+                "Type": "Movie",
+                "MediaType": "Video",
+                "RunTimeTicks": s.now_playing_runtime_ticks
+            });
+            obj["PlayState"] = json!({
+                "PositionTicks": s.position_ticks,
+                "IsPaused": s.is_paused,
+                "PlayMethod": "DirectStream"
+            });
+        }
+    }
+    obj
+}
+
+pub(super) fn parse_emby_client_identity(headers: &HeaderMap) -> (String, String, String) {
     let field = |key| {
         ["authorization", "x-emby-authorization"]
             .into_iter()
@@ -382,7 +674,12 @@ fn parse_client_identity(headers: &HeaderMap) -> (String, String) {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("EmbyClient")
         .trim();
-    let client = match (field("Client"), field("Version")) {
+    let client = field("Client");
+    let version = field("Version");
+    let device = field("Device");
+    let device_id = field("DeviceId");
+
+    let client_name: String = match (client, version) {
         (Some(c), Some(v)) => format!("{c}/{v}"),
         (Some(c), None) => c,
         _ => ua.to_string(),
@@ -390,26 +687,52 @@ fn parse_client_identity(headers: &HeaderMap) -> (String, String) {
     .chars()
     .take(60)
     .collect();
-    let device = field("DeviceId")
-        .unwrap_or_else(|| Uuid::new_v4().to_string())
+
+    let device_name: String = device
+        .unwrap_or_else(|| client_name.clone())
+        .chars()
+        .take(60)
+        .collect();
+
+    let stable_device_id: String = device_id
+        .unwrap_or_else(|| format!("anonymous:{}", Uuid::new_v4().simple()))
         .chars()
         .take(128)
         .collect();
-    (device, client)
+
+    (stable_device_id, device_name, client_name)
 }
 
 pub async fn login(
     State(app): State<App>,
     headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
     Json(input): Json<Credentials>,
-) -> Result<Json<Value>> {
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
     let username = input.username.trim();
-    let (id, salt, hash): (i64, Vec<u8>, Vec<u8>) =
+    if username.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "请输入用户名".to_string()));
+    }
+    let ip = client_ip(&headers, peer.map(|ConnectInfo(addr)| addr));
+    if app.login_rate_limited(username, &ip).await {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "登录失败次数过多，请稍后重试".to_string(),
+        ));
+    }
+
+    let user_row: Option<(i64, Vec<u8>, Vec<u8>)> =
         sqlx::query_as("SELECT id,salt,password_hash FROM users WHERE username=$1")
             .bind(username)
             .fetch_optional(&app.db)
-            .await?
-            .ok_or(UNAUTHORIZED)?;
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let Some((id, salt, hash)) = user_row else {
+        app.record_failed_login(username, &ip).await;
+        return Err((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string()));
+    };
+
     let password = input.password;
     let verified = tokio::task::spawn_blocking(move || {
         pbkdf2::verify(
@@ -422,47 +745,245 @@ pub async fn login(
         .is_ok()
     })
     .await
-    .map_err(|_| UNAUTHORIZED)?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if !verified {
-        return Err(UNAUTHORIZED);
+        app.record_failed_login(username, &ip).await;
+        return Err((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string()));
     }
+    app.clear_failed_login(username).await;
+
     let token = Uuid::new_v4().simple().to_string();
-    let (device, client) = parse_client_identity(&headers);
-    sqlx::query("INSERT INTO access_tokens(digest,user_id,device) VALUES($1,$2,$3)")
-        .bind(digest(&SHA256, token.as_bytes()).as_ref())
+    let digest_raw = token_digest_bytes(&token);
+    let digest_key = digest_hex(&digest_raw);
+    let (device_id, device_name, client_name) = parse_emby_client_identity(&headers);
+
+    let mut tx = app
+        .db
+        .begin()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let rotated = if !device_id.starts_with("anonymous:") {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "DELETE FROM access_tokens WHERE user_id=$1 AND device=$2 RETURNING digest",
+        )
         .bind(id)
-        .bind(&device)
-        .execute(&app.db)
-        .await?;
+        .bind(&device_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    } else {
+        Vec::new()
+    };
+    sqlx::query(
+        "INSERT INTO access_tokens(digest,user_id,device,device_name,client_name) VALUES($1,$2,$3,$4,$5)",
+    )
+    .bind(&digest_raw)
+    .bind(id)
+    .bind(&device_id)
+    .bind(&device_name)
+    .bind(&client_name)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    invalidate_token_caches(&app, &rotated).await;
+
+    let session = ActiveSession {
+        last_activity: Utc::now(),
+        now_playing_item_id: None,
+        now_playing_name: None,
+        now_playing_runtime_ticks: None,
+        position_ticks: 0,
+        is_paused: false,
+    };
+    app.active_sessions
+        .insert(digest_key, session.clone())
+        .await;
+
     Ok(Json(json!({
         "User": user(id, username, &app),
         "ServerId": app.server_id,
         "AccessToken": token,
-        "SessionInfo": session(id, username, &device, &client)
+        "SessionInfo": session_json(id, username, &device_id, &device_name, &client_name, Some(&session), true)
     })))
 }
 
 pub async fn logout(
     State(app): State<App>,
     Extension(owner): Extension<Owner>,
-) -> Result<StatusCode> {
+) -> crate::Result<StatusCode> {
+    let raw = token_digest_bytes(&owner.token);
     sqlx::query("UPDATE access_tokens SET revoked_at=now() WHERE digest=$1")
-        .bind(digest(&SHA256, owner.token.as_bytes()).as_ref())
+        .bind(&raw)
         .execute(&app.db)
         .await?;
+    invalidate_token_caches(&app, &[raw]).await;
     Ok(StatusCode::NO_CONTENT)
 }
+
+pub async fn post_capabilities(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+    payload: Option<Json<Value>>,
+) -> StatusCode {
+    app.client_capabilities
+        .insert(
+            owner.token_digest.clone(),
+            json!({
+                "UserId": owner.id.to_string(),
+                "DeviceId": owner.device,
+                "DeviceName": owner.device_name,
+                "Client": owner.client_name,
+                "Capabilities": payload.map(|Json(v)| v).unwrap_or_else(|| json!({}))
+            }),
+        )
+        .await;
+    if let Some(mut session) = app.active_sessions.get(&owner.token_digest).await {
+        session.last_activity = Utc::now();
+        app.active_sessions
+            .insert(owner.token_digest.clone(), session)
+            .await;
+    }
+    StatusCode::NO_CONTENT
+}
+
 pub async fn me(State(app): State<App>, Extension(owner): Extension<Owner>) -> Json<Value> {
     Json(user(owner.id, &owner.name, &app))
 }
-pub async fn sessions(Extension(owner): Extension<Owner>) -> Json<Value> {
-    Json(json!([session(owner.id, &owner.name, &owner.device, &owner.ua)]))
+
+pub async fn admin_me(Extension(owner): Extension<Owner>) -> Json<Value> {
+    Json(json!({
+        "user": {
+            "id": owner.id.to_string(),
+            "username": owner.name,
+            "is_administrator": true
+        },
+        "session": {
+            "device_id": owner.device,
+            "device_name": owner.device_name,
+            "client_name": owner.client_name
+        }
+    }))
+}
+
+pub async fn sessions(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+) -> crate::Result<Json<Value>> {
+    let rows: Vec<(Vec<u8>, String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT digest, device, device_name, client_name, last_used_at
+         FROM access_tokens
+         WHERE user_id = $1 AND revoked_at IS NULL AND last_used_at >= now() - interval '24 hours'
+         ORDER BY last_used_at DESC
+         LIMIT 50",
+    )
+    .bind(owner.id)
+    .fetch_all(&app.db)
+    .await?;
+
+    let mut out = Vec::new();
+    let mut seen_devices = HashSet::new();
+    for (raw_digest, dev, dev_name, cli_name, last_used) in rows {
+        if !seen_devices.insert(dev.clone()) {
+            continue;
+        }
+        let hex = digest_hex(&raw_digest);
+        let live = app.active_sessions.get(&hex).await;
+        let is_active = live
+            .as_ref()
+            .is_some_and(|s| (Utc::now() - s.last_activity).num_minutes() < 15)
+            || (Utc::now() - last_used).num_minutes() < 15;
+        let effective_dev_name = if dev_name.is_empty() {
+            dev.clone()
+        } else {
+            dev_name
+        };
+        let effective_cli = if cli_name.is_empty() {
+            owner.client_name.clone()
+        } else {
+            cli_name
+        };
+        let mut item = session_json(
+            owner.id,
+            &owner.name,
+            &dev,
+            &effective_dev_name,
+            &effective_cli,
+            live.as_ref(),
+            is_active,
+        );
+        if live.is_none() {
+            item["LastActivityDate"] = json!(last_used);
+        }
+        out.push(item);
+    }
+    if out.is_empty() {
+        let live = app.active_sessions.get(&owner.token_digest).await;
+        out.push(session_json(
+            owner.id,
+            &owner.name,
+            &owner.device,
+            &owner.device_name,
+            &owner.client_name,
+            live.as_ref(),
+            true,
+        ));
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+async fn revoke_by_device_id(app: &App, user_id: i64, device_id: &str) -> crate::Result<usize> {
+    let trimmed = device_id.trim();
+    if trimmed.is_empty() {
+        return Err(BAD);
+    }
+    let removed = sqlx::query_scalar::<_, Vec<u8>>(
+        "UPDATE access_tokens SET revoked_at=now()
+         WHERE user_id=$1 AND device=$2 AND revoked_at IS NULL
+         RETURNING digest",
+    )
+    .bind(user_id)
+    .bind(trimmed)
+    .fetch_all(&app.db)
+    .await?;
+    let count = removed.len();
+    invalidate_token_caches(app, &removed).await;
+    Ok(count)
+}
+
+pub async fn delete_device(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+) -> crate::Result<StatusCode> {
+    let device_id = owner.query.get("Id").ok_or(BAD)?;
+    revoke_by_device_id(&app, owner.id, device_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct RevokeDeviceRequest {
+    device_id: String,
+}
+
+pub async fn revoke_session_device(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+    Json(req): Json<RevokeDeviceRequest>,
+) -> crate::Result<Json<Value>> {
+    let revoked = revoke_by_device_id(&app, owner.id, &req.device_id).await?;
+    Ok(Json(json!({ "revoked": revoked })))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_emby_auth_field, extract_emby_token, EmbyQuery};
-    use axum::http::HeaderMap;
+    use super::{
+        client_ip, extract_emby_auth_field, extract_emby_token, parse_emby_client_identity,
+        EmbyQuery,
+    };
+    use axum::http::{HeaderMap, HeaderValue};
 
     #[test]
     fn extracts_tokens_from_headers_and_query_aliases() {
@@ -485,6 +1006,34 @@ mod tests {
             .as_deref(),
             Some("dev-1")
         );
+        let (dev_id, dev_name, client_name) = parse_emby_client_identity(&headers);
+        assert_eq!(dev_id, "dev-1");
+        assert_eq!(dev_name, "AppleTV");
+        assert_eq!(client_name, "Infuse");
+    }
+
+    #[test]
+    fn parses_client_identity_with_version_and_anonymous_fallback() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static(
+                r#"MediaBrowser Client="RX-Amane Web", Device="MacBrowser", Version="0.1.0""#,
+            ),
+        );
+        let (dev_id, dev_name, client_name) = parse_emby_client_identity(&headers);
+        assert!(dev_id.starts_with("anonymous:"));
+        assert_eq!(dev_name, "MacBrowser");
+        assert_eq!(client_name, "RX-Amane Web/0.1.0");
+    }
+
+    #[test]
+    fn client_ip_falls_back_to_connect_info() {
+        let ip = client_ip(
+            &HeaderMap::new(),
+            Some("[2001:db8::1]:1234".parse().unwrap()),
+        );
+        assert_eq!(ip, "2001:db8::1");
     }
 
     #[test]

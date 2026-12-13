@@ -1,6 +1,55 @@
-export const getAdminToken = () => sessionStorage.getItem('token')
-export const setAdminToken = token => sessionStorage.setItem('token', token)
-export const clearAdminToken = () => sessionStorage.removeItem('token')
+const TOKEN_STORAGE_KEY = 'rx_amane_admin_token'
+const DEVICE_ID_STORAGE_KEY = 'rx_amane_web_device_id'
+
+export function getAdminToken() {
+  try {
+    const token = localStorage.getItem(TOKEN_STORAGE_KEY)
+    if (token) return token
+    const legacy = sessionStorage.getItem('token')
+    if (legacy) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, legacy)
+      sessionStorage.removeItem('token')
+      return legacy
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function setAdminToken(token) {
+  try {
+    if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token)
+    else localStorage.removeItem(TOKEN_STORAGE_KEY)
+    sessionStorage.removeItem('token')
+  } catch {}
+}
+
+export function clearAdminToken() {
+  try {
+    localStorage.removeItem(TOKEN_STORAGE_KEY)
+    sessionStorage.removeItem('token')
+  } catch {}
+}
+
+function getWebDeviceId() {
+  try {
+    let deviceId = localStorage.getItem(DEVICE_ID_STORAGE_KEY)
+    if (!deviceId) {
+      deviceId = typeof crypto?.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      localStorage.setItem(DEVICE_ID_STORAGE_KEY, deviceId)
+    }
+    return deviceId
+  } catch {
+    return 'rx-amane-web'
+  }
+}
+
+function buildEmbyAuthHeader() {
+  return `MediaBrowser Client="RX-Amane Web", Device="Browser", DeviceId="${getWebDeviceId()}", Version="0.1.0"`
+}
 
 let onUnauthorized
 export function setUnauthorizedHandler(handler) {
@@ -8,7 +57,10 @@ export function setUnauthorizedHandler(handler) {
 }
 
 export async function request(url, body, options = {}) {
-  const headers = { 'Content-Type': 'application/json' }
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Emby-Authorization': buildEmbyAuthHeader()
+  }
   const login = url === '/Users/AuthenticateByName'
   const token = getAdminToken()
   if (!login && token) headers['X-Emby-Token'] = token
@@ -18,10 +70,15 @@ export async function request(url, body, options = {}) {
     method: body !== undefined ? 'POST' : 'GET',
     body: body !== undefined ? JSON.stringify(body) : undefined
   })
-  if (response.status === 401) {
-    if (login) throw new Error('账号或密码错误，请重新输入')
-    if (token === getAdminToken()) onUnauthorized()
-    throw new Error('登录已失效，请重新登录')
+  if (response.status === 401 || response.status === 403) {
+    const errText = await response.text().catch(() => '')
+    if (login) throw new Error(errText || '账号或密码错误，请重新输入')
+    const message = errText || (response.status === 403 ? '当前账户无权访问管理控制台' : '登录已失效，请重新登录')
+    if (token && token === getAdminToken()) {
+      clearAdminToken()
+      onUnauthorized?.(message)
+    }
+    throw new Error(message)
   }
   if (response.status === 409) {
     const data = await response.json().catch(() => null)
@@ -44,6 +101,8 @@ export const adminApi = {
     const data = await request('/Users/AuthenticateByName', { Username, Pw })
     return { token: data.AccessToken, user: data.User }
   },
+  getMe: () => request('/api/admin/auth/me'),
+  logout: () => request('/Sessions/Logout', {}),
   async listMedia({ keyword = '', limit = 30, offset = 0, state = 'all', favorite = false, tag = '', filter = '', sort = 'recent', seed = '0' }, options) {
     const params = { SearchTerm: keyword, Limit: limit, StartIndex: offset, State: state, Sort: sort }
     if (favorite) params.Favorite = 'true'

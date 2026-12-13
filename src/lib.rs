@@ -55,8 +55,73 @@ struct Service {
     alist: alist::Alist,
     server_id: String,
     sessions: moka::future::Cache<(String, String), i64>,
+    token_cache: moka::future::Cache<String, auth::CachedToken>,
+    token_touch_debounce: moka::future::Cache<String, ()>,
+    failed_login_attempts: moka::future::Cache<String, u32>,
+    client_capabilities: moka::future::Cache<String, serde_json::Value>,
+    active_sessions: moka::future::Cache<String, auth::ActiveSession>,
     subtitle_candidates: moka::future::Cache<String, subtitles::OnlineSubtitleCandidate>,
     scrape_notify: tokio::sync::Notify,
+}
+
+async fn bump_failed_login_counter_in(
+    cache: &moka::future::Cache<String, u32>,
+    key: String,
+) -> u32 {
+    let next = cache.get(&key).await.unwrap_or(0).saturating_add(1);
+    cache.insert(key, next).await;
+    next
+}
+
+async fn login_rate_limited_in(
+    cache: &moka::future::Cache<String, u32>,
+    username: &str,
+    client_ip: &str,
+) -> bool {
+    let user_key = format!("user:{}", username.trim().to_ascii_lowercase());
+    let pair_key = format!("pair:{client_ip}:{}", username.trim().to_ascii_lowercase());
+    let ip_key = format!("ip:{client_ip}");
+    cache.get(&user_key).await.unwrap_or(0) >= 15
+        || cache.get(&pair_key).await.unwrap_or(0) >= 15
+        || cache.get(&ip_key).await.unwrap_or(0) >= 30
+}
+
+async fn record_failed_login_in(
+    cache: &moka::future::Cache<String, u32>,
+    username: &str,
+    client_ip: &str,
+) {
+    let lower = username.trim().to_ascii_lowercase();
+    let user_key = format!("user:{lower}");
+    let pair_key = format!("pair:{client_ip}:{lower}");
+    let ip_seen_key = format!("ip-seen:{client_ip}:{lower}");
+    let ip_key = format!("ip:{client_ip}");
+    bump_failed_login_counter_in(cache, user_key).await;
+    bump_failed_login_counter_in(cache, pair_key).await;
+    if cache.get(&ip_seen_key).await.is_none() {
+        cache.insert(ip_seen_key, 1).await;
+        bump_failed_login_counter_in(cache, ip_key).await;
+    }
+}
+
+async fn clear_failed_login_in(cache: &moka::future::Cache<String, u32>, username: &str) {
+    cache
+        .invalidate(&format!("user:{}", username.trim().to_ascii_lowercase()))
+        .await;
+}
+
+impl Service {
+    pub(crate) async fn login_rate_limited(&self, username: &str, client_ip: &str) -> bool {
+        login_rate_limited_in(&self.failed_login_attempts, username, client_ip).await
+    }
+
+    pub(crate) async fn record_failed_login(&self, username: &str, client_ip: &str) {
+        record_failed_login_in(&self.failed_login_attempts, username, client_ip).await;
+    }
+
+    pub(crate) async fn clear_failed_login(&self, username: &str) {
+        clear_failed_login_in(&self.failed_login_attempts, username).await;
+    }
 }
 
 #[derive(Deserialize)]
@@ -257,6 +322,26 @@ pub async fn serve() -> anyhow::Result<()> {
             .max_capacity(2048)
             .time_to_idle(std::time::Duration::from_secs(86400))
             .build(),
+        token_cache: moka::future::Cache::builder()
+            .max_capacity(2000)
+            .time_to_live(std::time::Duration::from_secs(60))
+            .build(),
+        token_touch_debounce: moka::future::Cache::builder()
+            .max_capacity(5000)
+            .time_to_live(std::time::Duration::from_secs(300))
+            .build(),
+        failed_login_attempts: moka::future::Cache::builder()
+            .max_capacity(50000)
+            .time_to_live(std::time::Duration::from_secs(60))
+            .build(),
+        client_capabilities: moka::future::Cache::builder()
+            .max_capacity(2000)
+            .time_to_idle(std::time::Duration::from_secs(86400))
+            .build(),
+        active_sessions: moka::future::Cache::builder()
+            .max_capacity(2000)
+            .time_to_idle(std::time::Duration::from_secs(1800))
+            .build(),
         subtitle_candidates: moka::future::Cache::builder()
             .max_capacity(4096)
             .time_to_live(std::time::Duration::from_secs(1800))
@@ -264,6 +349,7 @@ pub async fn serve() -> anyhow::Result<()> {
         scrape_notify: tokio::sync::Notify::new(),
     });
     scraper::spawn_worker(app.clone());
+    auth::spawn_cleanup(app.clone());
     let private = library::routes()
         .merge(playback::routes())
         .merge(subtitles::routes())
@@ -272,18 +358,13 @@ pub async fn serve() -> anyhow::Result<()> {
         .route("/Users/:user", get(auth::me))
         .route("/Sessions", get(auth::sessions))
         .route("/Sessions/Logout", post(auth::logout))
-        .route(
-            "/Sessions/Capabilities",
-            post(|| async { StatusCode::NO_CONTENT }),
-        )
-        .route(
-            "/Sessions/Capabilities/Full",
-            post(|| async { StatusCode::NO_CONTENT }),
-        );
+        .route("/Sessions/Capabilities", post(auth::post_capabilities))
+        .route("/Sessions/Capabilities/Full", post(auth::post_capabilities))
+        .route("/Devices", axum::routing::delete(auth::delete_device));
     let emby = private
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::authorize))
         .route("/System/Ping", get(auth::ping).post(auth::ping))
-        .route("/System/Info/Public", get(auth::info))
+        .route("/System/Info/Public", get(auth::info_public))
         .route(
             "/Users/Public",
             get(|| async { axum::Json(serde_json::json!([])) }),
@@ -291,6 +372,8 @@ pub async fn serve() -> anyhow::Result<()> {
         .route("/Users/AuthenticateByName", post(auth::login));
     let admin = scanner::routes()
         .merge(admin::routes())
+        .route("/auth/me", get(auth::admin_me))
+        .route("/sessions/revoke", post(auth::revoke_session_device))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::authorize));
     let router = Router::new()
         .merge(emby.clone())
@@ -304,13 +387,20 @@ pub async fn serve() -> anyhow::Result<()> {
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     println!("rx-amane {}", listener.local_addr()?);
-    axum::serve(listener, router).await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_dotenv_line, parse_roots};
+    use super::{
+        clear_failed_login_in, login_rate_limited_in, parse_dotenv_line, parse_roots,
+        record_failed_login_in,
+    };
 
     #[test]
     fn parses_dotenv_lines_with_quotes_and_comments() {
@@ -347,5 +437,34 @@ mod tests {
             parse_roots(r#"["/🎬我的网盘/合集/其他","/115/B"]"#).unwrap(),
             vec!["/🎬我的网盘/合集/其他", "/115/B"]
         );
+    }
+
+    #[tokio::test]
+    async fn failed_login_rate_limit_blocks_after_threshold() {
+        let cache = moka::future::Cache::builder()
+            .max_capacity(500)
+            .time_to_live(std::time::Duration::from_secs(60))
+            .build();
+
+        for i in 0..14 {
+            record_failed_login_in(&cache, "Admin", "10.0.0.1").await;
+            assert!(
+                !login_rate_limited_in(&cache, "admin", "10.0.0.1").await,
+                "attempt {i} should not be rate limited yet"
+            );
+        }
+        record_failed_login_in(&cache, "admin", "10.0.0.1").await;
+        assert!(login_rate_limited_in(&cache, "Admin", "10.0.0.2").await);
+        assert!(login_rate_limited_in(&cache, "admin", "10.0.0.1").await);
+
+        clear_failed_login_in(&cache, "ADMIN").await;
+        assert!(!login_rate_limited_in(&cache, "admin", "10.0.0.2").await);
+        // Same (IP, user) pair counter still blocks 10.0.0.1 unless IP differs.
+        assert!(login_rate_limited_in(&cache, "admin", "10.0.0.1").await);
+
+        for i in 0..30 {
+            record_failed_login_in(&cache, &format!("u{i}"), "10.0.0.9").await;
+        }
+        assert!(login_rate_limited_in(&cache, "fresh_user", "10.0.0.9").await);
     }
 }
