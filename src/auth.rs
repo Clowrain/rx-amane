@@ -885,6 +885,8 @@ pub async fn info(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
 struct ParsedLoginCredentials {
     username: String,
     password: String,
+    body_format: &'static str,
+    keys: Vec<String>,
 }
 
 fn parse_login_credentials_with_query(
@@ -894,6 +896,12 @@ fn parse_login_credentials_with_query(
     let mut username: Option<String> = None;
     let mut pw_field: Option<String> = None;
     let mut password_field: Option<String> = None;
+    let mut keys: Vec<String> = Vec::new();
+    let mut record_key = |k: &str| {
+        if keys.len() < 12 && !keys.iter().any(|existing| existing == k) {
+            keys.push(k.chars().take(32).collect());
+        }
+    };
 
     let mut apply_pair = |k: &str, v: &str| {
         let lower = k.to_ascii_lowercase();
@@ -909,20 +917,27 @@ fn parse_login_credentials_with_query(
         }
     };
 
-    if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) {
+    let body_format = if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) {
         for (k, v) in obj {
+            record_key(&k);
             if let Some(val) = v.as_str() {
                 apply_pair(&k, val);
             }
         }
-    } else {
+        "json"
+    } else if !body.trim_ascii().is_empty() {
         for (k, v) in url::form_urlencoded::parse(body) {
+            record_key(&k);
             apply_pair(&k, &v);
         }
-    }
+        "form"
+    } else {
+        "empty"
+    };
 
     if let Some(q) = query {
         for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            record_key(&format!("query:{k}"));
             apply_pair(&k, &v);
         }
     }
@@ -934,7 +949,12 @@ fn parse_login_credentials_with_query(
         .filter(|s| !s.is_empty())
         .or(password_field)
         .unwrap_or_default();
-    Ok(ParsedLoginCredentials { username, password })
+    Ok(ParsedLoginCredentials {
+        username,
+        password,
+        body_format,
+        keys,
+    })
 }
 
 #[cfg(test)]
@@ -1090,6 +1110,10 @@ pub async fn login(
     };
 
     let has_password = !hash.is_empty();
+    let body_format = input.body_format;
+    let body_keys = input.keys;
+    let content_type = header_lossy(&headers, header::CONTENT_TYPE.as_str())
+        .unwrap_or_else(|| "-".to_string());
     let password = input.password;
     let pw_len = password.len();
     let verified = if !has_password {
@@ -1110,12 +1134,15 @@ pub async fn login(
     };
     if !verified {
         eprintln!(
-            "emby login 401: reason=password_mismatch, client={}, ip={}, user_id={}, has_password={}, pw_len={}",
+            "emby login 401: reason=password_mismatch, client={}, ip={}, user_id={}, has_password={}, pw_len={}, format={}, ct=\"{}\", keys={:?}",
             client_hint,
             ip,
             id,
             has_password,
-            pw_len
+            pw_len,
+            body_format,
+            content_type,
+            body_keys
         );
         app.record_failed_login(username, &ip).await;
         return Err((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string()));
