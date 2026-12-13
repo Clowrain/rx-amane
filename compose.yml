@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rx_amane
+      POSTGRES_DB: rx_amane
+      POSTGRES_PASSWORD: ${RX_AMANE_DB_PASSWORD:?请在同目录 .env 中配置 RX_AMANE_DB_PASSWORD}
+      TZ: Asia/Shanghai
+    volumes:
+      - ./pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rx_amane -d rx_amane"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rx-amane:
+    image: ghcr.io/clowrain/rx-amane:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      RX_AMANE_LISTEN: 0.0.0.0:18096
+      RX_AMANE_DB_HOST: db
+      RX_AMANE_DB_PORT: 5432
+      TZ: Asia/Shanghai
+    ports:
+      - "18096:18096"
+    volumes:
+      - ./data:/data/data
+    tmpfs:
+      - /tmp:size=256m
