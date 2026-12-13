@@ -208,6 +208,12 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn header_lossy(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+}
+
 fn extract_emby_auth_field(auth_header: &str, key: &str) -> Option<String> {
     let bytes = auth_header.as_bytes();
     let mut start = 0;
@@ -227,7 +233,7 @@ fn extract_emby_auth_field(auth_header: &str, key: &str) -> Option<String> {
             quoted = !quoted;
             continue;
         }
-        if byte == b',' && !quoted {
+        if (byte == b',' || byte == b';') && !quoted {
             fields.push(&auth_header[start..i]);
             start = i + 1;
         }
@@ -271,20 +277,18 @@ fn extract_emby_auth_field(auth_header: &str, key: &str) -> Option<String> {
 
 pub(super) fn extract_emby_token(headers: &HeaderMap, api_key: Option<&str>) -> Option<String> {
     for key in ["x-emby-token", "x-mediabrowser-token", "x-admin-token"] {
-        if let Some(t) = headers
-            .get(key)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
+        if let Some(t) = header_lossy(headers, key)
+            .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
         {
-            return Some(t.to_string());
+            return Some(t);
         }
     }
     for auth in ["authorization", "x-emby-authorization"]
         .into_iter()
-        .filter_map(|key| headers.get(key).and_then(|v| v.to_str().ok()))
+        .filter_map(|key| header_lossy(headers, key))
     {
-        if let Some(tok) = extract_emby_auth_field(auth, "Token") {
+        if let Some(tok) = extract_emby_auth_field(&auth, "Token") {
             return Some(tok);
         }
         let trimmed = auth.trim();
@@ -457,7 +461,30 @@ pub async fn authorize(
     for (k, v) in url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()) {
         query.add(&k, &v).map_err(|e| e.into_response())?;
     }
-    let token = extract_emby_token(req.headers(), query.get("apikey")).ok_or_else(|| {
+    let req_method = req.method().clone();
+    let req_path = req.uri().path().to_owned();
+    let token = extract_emby_token(
+        req.headers(),
+        query.get("apikey").or_else(|| query.get("token")),
+    )
+    .ok_or_else(|| {
+        let present_auth_headers: Vec<&str> = [
+            "x-emby-token",
+            "x-mediabrowser-token",
+            "x-admin-token",
+            "x-emby-authorization",
+            "authorization",
+        ]
+        .into_iter()
+        .filter(|h| req.headers().contains_key(*h))
+        .collect();
+        eprintln!(
+            "emby auth 401 [{} {}]: missing token (auth_headers={:?}, has_query_apikey={})",
+            req_method,
+            req_path,
+            present_auth_headers,
+            query.get("apikey").is_some() || query.get("token").is_some()
+        );
         (StatusCode::UNAUTHORIZED, "缺少访问令牌，请先登录").into_response()
     })?;
     let digest_raw = token_digest_bytes(&token);
@@ -491,6 +518,12 @@ pub async fn authorize(
         .await
         .map_err(|error| {
             if matches!(error.as_ref(), sqlx::Error::RowNotFound) {
+                eprintln!(
+                    "emby auth 401 [{} {}]: token unknown or revoked (token_len={})",
+                    req_method,
+                    req_path,
+                    token.len()
+                );
                 (
                     StatusCode::UNAUTHORIZED,
                     "登录凭证无效或已过期，请重新登录",
@@ -742,12 +775,58 @@ pub async fn info(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
     }))
 }
 
-#[derive(Deserialize)]
-pub struct Credentials {
-    #[serde(rename = "Username", alias = "username")]
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedLoginCredentials {
     username: String,
-    #[serde(rename = "Pw", alias = "password", default)]
     password: String,
+}
+
+fn parse_login_credentials(
+    body: &[u8],
+) -> std::result::Result<ParsedLoginCredentials, (StatusCode, String)> {
+    let mut username: Option<String> = None;
+    let mut password: Option<String> = None;
+
+    if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) {
+        for (k, v) in obj {
+            let Some(val) = v.as_str() else {
+                continue;
+            };
+            let lower = k.to_ascii_lowercase();
+            if lower == "username" {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && username.is_none() {
+                    username = Some(trimmed.to_owned());
+                }
+            } else if matches!(lower.as_str(), "pw" | "password")
+                && password.as_deref().is_none_or(str::is_empty)
+            {
+                password = Some(val.to_owned());
+            }
+        }
+    } else {
+        for (k, v) in url::form_urlencoded::parse(body) {
+            let lower = k.to_ascii_lowercase();
+            if lower == "username" {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() && username.is_none() {
+                    username = Some(trimmed.to_owned());
+                }
+            } else if matches!(lower.as_str(), "pw" | "password")
+                && password.as_deref().is_none_or(str::is_empty)
+            {
+                password = Some(v.into_owned());
+            }
+        }
+    }
+
+    let Some(username) = username else {
+        return Err((StatusCode::BAD_REQUEST, "请输入用户名".to_string()));
+    };
+    Ok(ParsedLoginCredentials {
+        username,
+        password: password.unwrap_or_default(),
+    })
 }
 
 fn user(id: i64, name: &str, is_admin: bool, has_password: bool, app: &App) -> Value {
@@ -805,14 +884,11 @@ pub(super) fn parse_emby_client_identity(headers: &HeaderMap) -> (String, String
     let field = |key| {
         ["authorization", "x-emby-authorization"]
             .into_iter()
-            .filter_map(|name| headers.get(name).and_then(|v| v.to_str().ok()))
-            .find_map(|auth| extract_emby_auth_field(auth, key))
+            .filter_map(|name| header_lossy(headers, name))
+            .find_map(|auth| extract_emby_auth_field(&auth, key))
     };
-    let ua = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("EmbyClient")
-        .trim();
+    let ua_owned = header_lossy(headers, "user-agent");
+    let ua = ua_owned.as_deref().unwrap_or("EmbyClient").trim();
     let client = field("Client");
     let version = field("Version");
     let device = field("Device");
@@ -846,13 +922,12 @@ pub async fn login(
     State(app): State<App>,
     headers: HeaderMap,
     peer: Option<ConnectInfo<SocketAddr>>,
-    Json(input): Json<Credentials>,
+    body: axum::body::Bytes,
 ) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    let input = parse_login_credentials(&body)?;
     let username = input.username.trim();
-    if username.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "请输入用户名".to_string()));
-    }
     let ip = client_ip(&headers, peer.map(|ConnectInfo(addr)| addr));
+    let (_, _, client_hint) = parse_emby_client_identity(&headers);
     if app.login_rate_limited(username, &ip).await {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
@@ -871,12 +946,19 @@ pub async fn login(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let Some((id, canonical_username, salt, hash, is_admin)) = user_row else {
+        eprintln!(
+            "emby login 401: reason=user_not_found, client={}, ip={}, pw_len={}",
+            client_hint,
+            ip,
+            input.password.len()
+        );
         app.record_failed_login(username, &ip).await;
         return Err((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string()));
     };
 
     let has_password = !hash.is_empty();
     let password = input.password;
+    let pw_len = password.len();
     let verified = if !has_password {
         password.is_empty()
     } else {
@@ -894,6 +976,14 @@ pub async fn login(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     if !verified {
+        eprintln!(
+            "emby login 401: reason=password_mismatch, client={}, ip={}, user_id={}, has_password={}, pw_len={}",
+            client_hint,
+            ip,
+            id,
+            has_password,
+            pw_len
+        );
         app.record_failed_login(username, &ip).await;
         return Err((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string()));
     }
@@ -1926,5 +2016,40 @@ mod tests {
         assert!(!super::can_delete_admin(true, 1));
         assert!(super::can_delete_admin(true, 2));
         assert!(super::can_delete_admin(false, 0));
+    }
+
+    #[test]
+    fn extracts_token_and_identity_from_utf8_and_semicolon_headers() {
+        let mut h = HeaderMap::new();
+        let raw = "MediaBrowser Client=\"SenPlayer\"; Device=\"张三的iPhone\"; DeviceId=\"dev-123\"; Version=\"1.0\"; Token=\"tok-utf8\"";
+        h.insert(
+            "x-emby-authorization",
+            HeaderValue::from_bytes(raw.as_bytes()).unwrap(),
+        );
+        assert_eq!(extract_emby_token(&h, None).as_deref(), Some("tok-utf8"));
+        let (dev_id, dev_name, client_name) = parse_emby_client_identity(&h);
+        assert_eq!(dev_id, "dev-123");
+        assert_eq!(dev_name, "张三的iPhone");
+        assert_eq!(client_name, "SenPlayer/1.0");
+    }
+
+    #[test]
+    fn parses_login_credentials_across_case_and_form_variants() {
+        let p1 = super::parse_login_credentials(br#"{"Username":"owner","Pw":"secret"}"#).unwrap();
+        assert_eq!(p1.username, "owner");
+        assert_eq!(p1.password, "secret");
+
+        let p2 =
+            super::parse_login_credentials(br#"{"userName":" owner ","Password":"secret2"}"#)
+                .unwrap();
+        assert_eq!(p2.username, "owner");
+        assert_eq!(p2.password, "secret2");
+
+        let p3 = super::parse_login_credentials(br#"{"username":"owner","pw":"secret3"}"#).unwrap();
+        assert_eq!(p3.password, "secret3");
+
+        let p4 = super::parse_login_credentials(b"Username=owner&Pw=form%21pw").unwrap();
+        assert_eq!(p4.username, "owner");
+        assert_eq!(p4.password, "form!pw");
     }
 }
