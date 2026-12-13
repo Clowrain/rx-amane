@@ -457,12 +457,15 @@ pub async fn authorize(
     mut req: Request,
     next: Next,
 ) -> std::result::Result<Response, Response> {
-    let mut query = EmbyQuery::default();
-    for (k, v) in url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()) {
-        query.add(&k, &v).map_err(|e| e.into_response())?;
-    }
     let req_method = req.method().clone();
     let req_path = req.uri().path().to_owned();
+    let mut query = EmbyQuery::default();
+    for (k, v) in url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()) {
+        if let Err(err) = query.add(&k, &v) {
+            eprintln!("emby auth 400 [{req_method} {req_path}]: conflicting query param {k}");
+            return Err(err.into_response());
+        }
+    }
     let token = extract_emby_token(
         req.headers(),
         query.get("apikey").or_else(|| query.get("token")),
@@ -572,10 +575,18 @@ pub async fn authorize(
     if req.method() == axum::http::Method::POST {
         let body = axum::body::to_bytes(std::mem::take(req.body_mut()), 2 * 1024 * 1024)
             .await
-            .map_err(|_| BAD.into_response())?;
-        if !body.is_empty() {
-            let payload: Value =
-                serde_json::from_slice(&body).map_err(|_| BAD.into_response())?;
+            .map_err(|_| {
+                eprintln!("emby auth 400 [{req_method} {req_path}]: failed reading POST body");
+                BAD.into_response()
+            })?;
+        if !body.trim_ascii().is_empty() {
+            let payload: Value = serde_json::from_slice(&body).map_err(|_| {
+                eprintln!(
+                    "emby auth 400 [{req_method} {req_path}]: invalid JSON POST body (len={})",
+                    body.len()
+                );
+                BAD.into_response()
+            })?;
             if let Some(obj) = payload.as_object() {
                 for (k, v) in obj {
                     if v.is_null()
@@ -594,12 +605,17 @@ pub async fn authorize(
                         continue;
                     }
                     if let Some(s) = v.as_str() {
-                        query.add(k, s).map_err(|e| e.into_response())?;
+                        query.add(k, s).map_err(|e| {
+                            eprintln!("emby auth 400 [{req_method} {req_path}]: conflicting JSON field {k}");
+                            e.into_response()
+                        })?;
                     } else if v.is_number() || v.is_boolean() {
-                        query
-                            .add(k, &v.to_string())
-                            .map_err(|e| e.into_response())?;
+                        query.add(k, &v.to_string()).map_err(|e| {
+                            eprintln!("emby auth 400 [{req_method} {req_path}]: conflicting JSON field {k}");
+                            e.into_response()
+                        })?;
                     } else {
+                        eprintln!("emby auth 400 [{req_method} {req_path}]: unsupported JSON field type {k}");
                         return Err(BAD.into_response());
                     }
                 }
@@ -611,6 +627,11 @@ pub async fn authorize(
         .get("userid")
         .is_some_and(|user| user != cached.user_id.to_string())
     {
+        eprintln!(
+            "emby auth 403 [{req_method} {req_path}]: UserId mismatch (token_user={}, requested={})",
+            cached.user_id,
+            query.get("userid").unwrap_or("-")
+        );
         return Err(DENIED.into_response());
     }
     let ua = req
@@ -720,6 +741,91 @@ pub async fn private_response(req: Request, next: Next) -> Response {
     response
 }
 
+/// 脱敏 Emby 请求 URI 中的凭据参数，避免访问令牌或密码写入日志。
+pub(crate) fn redacted_uri(uri: &axum::http::Uri) -> String {
+    let Some(query) = uri.query() else {
+        return uri.path().to_owned();
+    };
+    let sanitized: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(
+            url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| {
+                let redacted = [
+                    "api_key",
+                    "apikey",
+                    "x-emby-token",
+                    "x-mediabrowser-token",
+                    "x-admin-token",
+                    "token",
+                    "pw",
+                    "password",
+                ]
+                .iter()
+                .any(|alias| k.eq_ignore_ascii_case(alias));
+                let val = if redacted {
+                    std::borrow::Cow::Borrowed("[REDACTED]")
+                } else {
+                    v
+                };
+                (k, val)
+            }),
+        )
+        .finish();
+    format!("{}?{}", uri.path(), sanitized)
+}
+
+/// 参照 rx-emby 记录 Emby API 请求、响应状态与耗时（自动跳过正常图片拉取，严格脱敏凭据）。
+pub(crate) async fn trace_emby_request(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let is_image = req.uri().path().contains("/Images/");
+    let uri = redacted_uri(req.uri());
+    let ua = header_lossy(req.headers(), header::USER_AGENT.as_str())
+        .map(|s| s.trim().chars().take(120).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    let range = header_lossy(req.headers(), header::RANGE.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "-".to_string());
+
+    if !is_image {
+        println!("[EMBY REQ] {method} {uri} | UA=\"{ua}\" | Range={range}");
+    }
+
+    let started = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status();
+    let elapsed_ms = started.elapsed().as_millis();
+    let redirect = if resp.headers().contains_key(header::LOCATION) {
+        "302-redirect"
+    } else {
+        "-"
+    };
+
+    if is_image {
+        if !status.is_success() && status != StatusCode::NOT_MODIFIED || elapsed_ms > 2000 {
+            eprintln!("[EMBY IMG] {method} {uri} -> HTTP {status} | elapsed={elapsed_ms}ms");
+        }
+    } else {
+        println!(
+            "[EMBY RESP] {method} {uri} -> HTTP {status} | elapsed={elapsed_ms}ms | Location={redirect}"
+        );
+    }
+    resp
+}
+
+/// 记录未匹配路由的 404 请求，便于排查客户端路径兼容问题。
+pub(crate) async fn log_unmatched_404(req: Request) -> StatusCode {
+    let ua = header_lossy(req.headers(), header::USER_AGENT.as_str())
+        .map(|s| s.trim().chars().take(120).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    eprintln!(
+        "[HTTP 404] {} {} | UA=\"{ua}\"",
+        req.method(),
+        redacted_uri(req.uri())
+    );
+    StatusCode::NOT_FOUND
+}
+
 fn local_address(headers: &HeaderMap) -> String {
     headers
         .get(header::HOST)
@@ -781,8 +887,9 @@ struct ParsedLoginCredentials {
     password: String,
 }
 
-fn parse_login_credentials(
+fn parse_login_credentials_with_query(
     body: &[u8],
+    query: Option<&str>,
 ) -> std::result::Result<ParsedLoginCredentials, (StatusCode, String)> {
     let mut username: Option<String> = None;
     let mut password: Option<String> = None;
@@ -820,6 +927,22 @@ fn parse_login_credentials(
         }
     }
 
+    if let Some(q) = query {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            let lower = k.to_ascii_lowercase();
+            if lower == "username" && username.is_none() {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    username = Some(trimmed.to_owned());
+                }
+            } else if matches!(lower.as_str(), "pw" | "password")
+                && password.as_deref().is_none_or(str::is_empty)
+            {
+                password = Some(v.into_owned());
+            }
+        }
+    }
+
     let Some(username) = username else {
         return Err((StatusCode::BAD_REQUEST, "请输入用户名".to_string()));
     };
@@ -827,6 +950,13 @@ fn parse_login_credentials(
         username,
         password: password.unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+fn parse_login_credentials(
+    body: &[u8],
+) -> std::result::Result<ParsedLoginCredentials, (StatusCode, String)> {
+    parse_login_credentials_with_query(body, None)
 }
 
 fn user(id: i64, name: &str, is_admin: bool, has_password: bool, app: &App) -> Value {
@@ -837,6 +967,7 @@ fn user(id: i64, name: &str, is_admin: bool, has_password: bool, app: &App) -> V
         "HasPassword": has_password,
         "HasConfiguredPassword": has_password,
         "EnableAutoLogin": false,
+        "PrimaryImageTag": "default-user-avatar-v1",
         "Policy": {"IsAdministrator": is_admin, "EnableMediaPlayback": true}
     })
 }
@@ -920,15 +1051,32 @@ pub(super) fn parse_emby_client_identity(headers: &HeaderMap) -> (String, String
 
 pub async fn login(
     State(app): State<App>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     peer: Option<ConnectInfo<SocketAddr>>,
     body: axum::body::Bytes,
 ) -> std::result::Result<Json<Value>, (StatusCode, String)> {
-    let input = parse_login_credentials(&body)?;
-    let username = input.username.trim();
     let ip = client_ip(&headers, peer.map(|ConnectInfo(addr)| addr));
     let (_, _, client_hint) = parse_emby_client_identity(&headers);
+    let input = match parse_login_credentials_with_query(&body, uri.query()) {
+        Ok(input) => input,
+        Err(err) => {
+            eprintln!(
+                "emby login 400: reason=invalid_credentials_payload, client={}, ip={}, body_len={}",
+                client_hint,
+                ip,
+                body.len()
+            );
+            return Err(err);
+        }
+    };
+    let username = input.username.trim();
     if app.login_rate_limited(username, &ip).await {
+        eprintln!(
+            "emby login 429: reason=rate_limited, client={}, ip={}",
+            client_hint,
+            ip
+        );
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             "登录失败次数过多，请稍后重试".to_string(),
@@ -2051,5 +2199,25 @@ mod tests {
         let p4 = super::parse_login_credentials(b"Username=owner&Pw=form%21pw").unwrap();
         assert_eq!(p4.username, "owner");
         assert_eq!(p4.password, "form!pw");
+
+        let p5 =
+            super::parse_login_credentials_with_query(b"", Some("Username=owner&Pw=q%21pw"))
+                .unwrap();
+        assert_eq!(p5.username, "owner");
+        assert_eq!(p5.password, "q!pw");
+    }
+
+    #[test]
+    fn redacted_uri_masks_emby_tokens_and_credentials() {
+        let uri: axum::http::Uri =
+            "/emby/Items?SortBy=SortName&api_key=secret-tok&X-Emby-Token=tok2&pw=p1"
+                .parse()
+                .unwrap();
+        let redacted = super::redacted_uri(&uri);
+        assert!(redacted.contains("SortBy=SortName"));
+        assert!(!redacted.contains("secret-tok"));
+        assert!(!redacted.contains("tok2"));
+        assert!(!redacted.contains("p1"));
+        assert!(redacted.contains("api_key=%5BREDACTED%5D"));
     }
 }

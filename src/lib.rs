@@ -395,7 +395,8 @@ pub(crate) fn build_router(app: App) -> Router {
             "/Users/Public",
             get(|| async { axum::Json(serde_json::json!([])) }),
         )
-        .route("/Users/AuthenticateByName", post(auth::login));
+        .route("/Users/AuthenticateByName", post(auth::login))
+        .layer(middleware::from_fn(auth::trace_emby_request));
     let admin = scanner::routes()
         .merge(admin::routes())
         .route("/auth/password", post(auth::change_password))
@@ -425,6 +426,7 @@ pub(crate) fn build_router(app: App) -> Router {
             "/",
             get(|| async { axum::response::Html(include_str!("../web_ui/index.html")) }),
         )
+        .fallback(auth::log_unmatched_404)
         .layer(middleware::from_fn(auth::private_response))
         .with_state(app)
 }
@@ -611,6 +613,7 @@ mod tests {
             (reqwest::Method::POST, "/emby/Users/1/Items/work_1/HideFromResume"),
             (reqwest::Method::POST, "/emby/Users/1/PlayedItems/work_1"),
             (reqwest::Method::DELETE, "/emby/Items/pl_1"),
+            (reqwest::Method::GET, "/emby/Users/1/Items/work_1/Images/Primary/0"),
         ];
         for (method, path) in protected {
             let resp = client
@@ -626,6 +629,13 @@ mod tests {
                 "{method} {path} should require auth"
             );
         }
+
+        let missing = client
+            .get(format!("{base}/emby/NonExistent/Route"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 
         server.abort();
     }

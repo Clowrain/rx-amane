@@ -542,7 +542,7 @@ async fn root(State(app): State<App>) -> Json<Value> {
     Json(folder(&app))
 }
 async fn views(State(app): State<App>) -> Json<Value> {
-    Json(json!({"Items":[folder(&app)],"TotalRecordCount":1}))
+    Json(json!({"Items":[folder(&app)],"StartIndex":0,"TotalRecordCount":1}))
 }
 
 /// 将 `GenreIds` / `StudioIds` / `PersonIds` / `Genres` / `Studios` / `Persons` 中的 ID 还原为真实名称。

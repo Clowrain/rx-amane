@@ -39,6 +39,10 @@ pub fn routes() -> Router<App> {
             "/Users/:user/Items/:item/Images/:image_type",
             get(item_image).head(item_image),
         )
+        .route(
+            "/Users/:user/Items/:item/Images/:image_type/:index",
+            get(item_image).head(item_image),
+        )
 }
 
 #[derive(Debug, Clone)]
