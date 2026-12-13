@@ -892,64 +892,49 @@ fn parse_login_credentials_with_query(
     query: Option<&str>,
 ) -> std::result::Result<ParsedLoginCredentials, (StatusCode, String)> {
     let mut username: Option<String> = None;
-    let mut password: Option<String> = None;
+    let mut pw_field: Option<String> = None;
+    let mut password_field: Option<String> = None;
+
+    let mut apply_pair = |k: &str, v: &str| {
+        let lower = k.to_ascii_lowercase();
+        if lower == "username" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && username.is_none() {
+                username = Some(trimmed.to_owned());
+            }
+        } else if lower == "pw" && pw_field.as_deref().is_none_or(str::is_empty) {
+            pw_field = Some(v.to_owned());
+        } else if lower == "password" && password_field.as_deref().is_none_or(str::is_empty) {
+            password_field = Some(v.to_owned());
+        }
+    };
 
     if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) {
         for (k, v) in obj {
-            let Some(val) = v.as_str() else {
-                continue;
-            };
-            let lower = k.to_ascii_lowercase();
-            if lower == "username" {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() && username.is_none() {
-                    username = Some(trimmed.to_owned());
-                }
-            } else if matches!(lower.as_str(), "pw" | "password")
-                && password.as_deref().is_none_or(str::is_empty)
-            {
-                password = Some(val.to_owned());
+            if let Some(val) = v.as_str() {
+                apply_pair(&k, val);
             }
         }
     } else {
         for (k, v) in url::form_urlencoded::parse(body) {
-            let lower = k.to_ascii_lowercase();
-            if lower == "username" {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() && username.is_none() {
-                    username = Some(trimmed.to_owned());
-                }
-            } else if matches!(lower.as_str(), "pw" | "password")
-                && password.as_deref().is_none_or(str::is_empty)
-            {
-                password = Some(v.into_owned());
-            }
+            apply_pair(&k, &v);
         }
     }
 
     if let Some(q) = query {
         for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
-            let lower = k.to_ascii_lowercase();
-            if lower == "username" && username.is_none() {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    username = Some(trimmed.to_owned());
-                }
-            } else if matches!(lower.as_str(), "pw" | "password")
-                && password.as_deref().is_none_or(str::is_empty)
-            {
-                password = Some(v.into_owned());
-            }
+            apply_pair(&k, &v);
         }
     }
 
     let Some(username) = username else {
         return Err((StatusCode::BAD_REQUEST, "请输入用户名".to_string()));
     };
-    Ok(ParsedLoginCredentials {
-        username,
-        password: password.unwrap_or_default(),
-    })
+    let password = pw_field
+        .filter(|s| !s.is_empty())
+        .or(password_field)
+        .unwrap_or_default();
+    Ok(ParsedLoginCredentials { username, password })
 }
 
 #[cfg(test)]
@@ -2205,6 +2190,12 @@ mod tests {
                 .unwrap();
         assert_eq!(p5.username, "owner");
         assert_eq!(p5.password, "q!pw");
+
+        let p6 = super::parse_login_credentials(
+            br#"{"Username":"owner","Password":"legacy-value","Pw":"real-pw"}"#,
+        )
+        .unwrap();
+        assert_eq!(p6.password, "real-pw");
     }
 
     #[test]
