@@ -4,6 +4,7 @@ mod admin;
 pub mod aggregate;
 mod alist;
 mod auth;
+mod emby_compat;
 mod images;
 mod library;
 pub mod net;
@@ -54,6 +55,7 @@ struct Service {
     db: PgPool,
     alist: alist::Alist,
     server_id: String,
+    listen_port: u16,
     sessions: moka::future::Cache<(String, String), i64>,
     token_cache: moka::future::Cache<String, auth::CachedToken>,
     token_touch_debounce: moka::future::Cache<String, ()>,
@@ -62,6 +64,7 @@ struct Service {
     active_sessions: moka::future::Cache<String, auth::ActiveSession>,
     subtitle_candidates: moka::future::Cache<String, subtitles::OnlineSubtitleCandidate>,
     scrape_notify: tokio::sync::Notify,
+    ws_events: tokio::sync::broadcast::Sender<auth::WsServerEvent>,
     image_client_cache_enabled: std::sync::atomic::AtomicBool,
 }
 
@@ -316,10 +319,12 @@ pub async fn serve() -> anyhow::Result<()> {
     tx.commit().await?;
 
     let initial_net_cfg = net::load_config(&db).await.unwrap_or_default();
+    let (ws_tx, _) = tokio::sync::broadcast::channel(256);
     let app = Arc::new(Service {
         db,
         alist,
         server_id,
+        listen_port: cfg.listen.port(),
         sessions: moka::future::Cache::builder()
             .max_capacity(2048)
             .time_to_idle(std::time::Duration::from_secs(86400))
@@ -349,16 +354,30 @@ pub async fn serve() -> anyhow::Result<()> {
             .time_to_live(std::time::Duration::from_secs(1800))
             .build(),
         scrape_notify: tokio::sync::Notify::new(),
+        ws_events: ws_tx,
         image_client_cache_enabled: std::sync::atomic::AtomicBool::new(
             initial_net_cfg.image_client_cache_enabled,
         ),
     });
     scraper::spawn_worker(app.clone());
     auth::spawn_cleanup(app.clone());
+    let router = build_router(app);
+    let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
+    println!("rx-amane {}", listener.local_addr()?);
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn build_router(app: App) -> Router {
     let private = library::routes()
         .merge(playback::routes())
         .merge(subtitles::routes())
         .merge(images::routes())
+        .merge(emby_compat::protected_routes())
         .route("/System/Info", get(auth::info))
         .route("/Users/:user", get(auth::me))
         .route("/Sessions", get(auth::sessions))
@@ -368,6 +387,8 @@ pub async fn serve() -> anyhow::Result<()> {
         .route("/Devices", axum::routing::delete(auth::delete_device));
     let emby = private
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::authorize))
+        .merge(emby_compat::public_routes())
+        .route("/Playback/BitrateTest", get(playback::bitrate_test).head(playback::bitrate_test))
         .route("/System/Ping", get(auth::ping).post(auth::ping))
         .route("/System/Info/Public", get(auth::info_public))
         .route(
@@ -396,7 +417,7 @@ pub async fn serve() -> anyhow::Result<()> {
         .route_layer(middleware::from_fn(auth::require_admin))
         .route("/auth/me", get(auth::admin_me))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::authorize));
-    let router = Router::new()
+    Router::new()
         .merge(emby.clone())
         .nest("/emby", emby)
         .nest("/api/admin", admin)
@@ -405,15 +426,7 @@ pub async fn serve() -> anyhow::Result<()> {
             get(|| async { axum::response::Html(include_str!("../web_ui/index.html")) }),
         )
         .layer(middleware::from_fn(auth::private_response))
-        .with_state(app);
-    let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
-    println!("rx-amane {}", listener.local_addr()?);
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await?;
-    Ok(())
+        .with_state(app)
 }
 
 #[cfg(test)]
@@ -487,5 +500,133 @@ mod tests {
             record_failed_login_in(&cache, &format!("u{i}"), "10.0.0.9").await;
         }
         assert!(login_rate_limited_in(&cache, "fresh_user", "10.0.0.9").await);
+    }
+
+    pub(crate) fn lazy_test_app() -> super::App {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:5432/rx_amane")
+            .unwrap();
+        let (ws_tx, _) = tokio::sync::broadcast::channel(16);
+        std::sync::Arc::new(super::Service {
+            alist: crate::alist::Alist::lazy_for_test(db.clone()),
+            db,
+            server_id: "test-server".into(),
+            listen_port: 18096,
+            sessions: moka::future::Cache::builder().max_capacity(16).build(),
+            token_cache: moka::future::Cache::builder().max_capacity(16).build(),
+            token_touch_debounce: moka::future::Cache::builder().max_capacity(16).build(),
+            failed_login_attempts: moka::future::Cache::builder().max_capacity(16).build(),
+            client_capabilities: moka::future::Cache::builder().max_capacity(16).build(),
+            active_sessions: moka::future::Cache::builder().max_capacity(16).build(),
+            subtitle_candidates: moka::future::Cache::builder().max_capacity(16).build(),
+            scrape_notify: tokio::sync::Notify::new(),
+            ws_events: ws_tx,
+            image_client_cache_enabled: std::sync::atomic::AtomicBool::new(true),
+        })
+    }
+
+    #[tokio::test]
+    async fn emby_compat_public_and_protected_routes_work_on_root_and_emby_prefix() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = super::build_router(lazy_test_app());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        for prefix in ["", "/emby"] {
+            let ping = client
+                .get(format!("{base}{prefix}/System/Ping"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ping.status(), reqwest::StatusCode::OK);
+            assert_eq!(ping.text().await.unwrap(), "Emby Server");
+
+            let users_public = client
+                .get(format!("{base}{prefix}/Users/Public"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(users_public.status(), reqwest::StatusCode::OK);
+            assert_eq!(users_public.json::<serde_json::Value>().await.unwrap(), serde_json::json!([]));
+
+            let bitrate_head = client
+                .head(format!("{base}{prefix}/Playback/BitrateTest?Size=512"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bitrate_head.status(), reqwest::StatusCode::OK);
+            assert_eq!(bitrate_head.headers()["content-length"], "512");
+
+            let ratings = client
+                .get(format!("{base}{prefix}/Localization/ParentalRatings"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ratings.status(), reqwest::StatusCode::OK);
+
+            let branding = client
+                .get(format!("{base}{prefix}/Branding/Configuration"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(branding.status(), reqwest::StatusCode::OK);
+        }
+
+        let protected = [
+            (reqwest::Method::GET, "/emby/System/Info"),
+            (reqwest::Method::GET, "/emby/Sessions"),
+            (reqwest::Method::POST, "/emby/Sessions/Capabilities"),
+            (reqwest::Method::POST, "/emby/Sessions/Capabilities/Full"),
+            (reqwest::Method::GET, "/emby/Items/Counts"),
+            (reqwest::Method::GET, "/emby/Genres"),
+            (reqwest::Method::GET, "/emby/Studios"),
+            (reqwest::Method::GET, "/emby/Persons"),
+            (reqwest::Method::GET, "/emby/Artists"),
+            (reqwest::Method::GET, "/emby/Tags"),
+            (reqwest::Method::GET, "/emby/Years"),
+            (reqwest::Method::GET, "/emby/OfficialRatings"),
+            (reqwest::Method::GET, "/emby/DisplayPreferences/home"),
+            (reqwest::Method::POST, "/emby/Playlists"),
+            (reqwest::Method::POST, "/emby/Collections"),
+            (reqwest::Method::GET, "/emby/Movies/Recommendations"),
+            (reqwest::Method::GET, "/emby/Shows/NextUp"),
+            (reqwest::Method::POST, "/emby/Library/Refresh"),
+            (reqwest::Method::GET, "/emby/ScheduledTasks"),
+            (reqwest::Method::GET, "/emby/System/ActivityLog/Entries"),
+            (reqwest::Method::GET, "/emby/System/Endpoint"),
+            (reqwest::Method::GET, "/emby/LiveTv/Info"),
+            (reqwest::Method::GET, "/emby/MediaSegments/work_1"),
+            (reqwest::Method::DELETE, "/emby/Videos/ActiveEncodings"),
+            (reqwest::Method::POST, "/emby/Videos/ActiveEncodings/Delete"),
+            (reqwest::Method::POST, "/emby/Users/1/Items/work_1/UserData"),
+            (reqwest::Method::POST, "/emby/Users/1/Items/work_1/HideFromResume"),
+            (reqwest::Method::POST, "/emby/Users/1/PlayedItems/work_1"),
+            (reqwest::Method::DELETE, "/emby/Items/pl_1"),
+        ];
+        for (method, path) in protected {
+            let resp = client
+                .request(method.clone(), format!("{base}{path}"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "{method} {path} should require auth"
+            );
+        }
+
+        server.abort();
     }
 }

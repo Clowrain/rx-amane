@@ -153,6 +153,27 @@ fn http_url(url: Url) -> Result<Url> {
 }
 
 impl Alist {
+    #[cfg(test)]
+    pub(crate) fn lazy_for_test(db: PgPool) -> Self {
+        let ttl = Duration::from_secs(60);
+        Self {
+            base: "http://127.0.0.1:5678".into(),
+            username: "test".into(),
+            password: "test".into(),
+            otp: None,
+            prefix: String::new(),
+            page_size: 100,
+            db,
+            client: Client::builder().no_proxy().build().unwrap(),
+            token: Mutex::new(None),
+            direct: Cache::builder().max_capacity(10).time_to_live(ttl).build(),
+            shared: Cache::builder().max_capacity(10).time_to_live(ttl).build(),
+            locks: Cache::builder().max_capacity(10).time_to_live(ttl).build(),
+            dirs: Cache::builder().max_capacity(10).time_to_live(ttl).build(),
+            unreachable: Cache::builder().max_capacity(10).time_to_live(ttl).build(),
+        }
+    }
+
     pub fn new(cfg: &Config, db: PgPool) -> Result<Self> {
         let base = cfg.alist_base_url.trim_end_matches('/').to_owned();
         http_url(Url::parse(&base)?)?;

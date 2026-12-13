@@ -1,7 +1,11 @@
 services:
   db:
     image: postgres:16-alpine
+    container_name: rx-amane-pg
     restart: unless-stopped
+    # 仅绑定宿主机回环地址，默认使用 15433 避开 NAS 上 rx-emby-pg (15432) 与系统 PG (5432)
+    ports:
+      - "127.0.0.1:${RX_AMANE_PG_PORT:-15433}:5432"
     environment:
       POSTGRES_USER: rx_amane
       POSTGRES_DB: rx_amane
@@ -14,23 +18,29 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    networks:
+      - default
 
   rx-amane:
     image: ghcr.io/clowrain/rx-amane:latest
+    container_name: rx-amane
     restart: unless-stopped
+    # 参考 rx-emby 使用 host 网络：可直接访问宿主机旁路由/容器代理（如 http://172.30.81.2:7899）及小雅 302 内网跳
+    network_mode: host
     depends_on:
       db:
         condition: service_healthy
     env_file:
       - .env
     environment:
-      RX_AMANE_LISTEN: 0.0.0.0:18096
-      RX_AMANE_DB_HOST: db
-      RX_AMANE_DB_PORT: 5432
+      RX_AMANE_LISTEN: ${RX_AMANE_LISTEN:-0.0.0.0:18096}
+      RX_AMANE_DB_HOST: 127.0.0.1
+      RX_AMANE_DB_PORT: ${RX_AMANE_PG_PORT:-15433}
       TZ: Asia/Shanghai
-    ports:
-      - "18096:18096"
     volumes:
       - ./data:/data/data
     tmpfs:
       - /tmp:size=256m
+
+networks:
+  default:

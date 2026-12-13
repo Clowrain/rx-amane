@@ -141,6 +141,28 @@ impl EmbyQuery {
         self.0.get(&key(k)).map(String::as_str)
     }
 
+    pub(crate) fn from_json_overlay(
+        &self,
+        obj: &serde_json::Map<String, Value>,
+    ) -> crate::Result<Self> {
+        let mut next = Self::default();
+        for (k, v) in obj {
+            if v.is_null() {
+                continue;
+            }
+            if let Some(s) = v.as_str() {
+                next.add(k, s)?;
+            } else if v.is_number() || v.is_boolean() {
+                next.add(k, &v.to_string())?;
+            }
+        }
+        // 保留鉴权参数与未在消息体中覆写的基础参数。
+        for (k, v) in &self.0 {
+            next.0.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        Ok(next)
+    }
+
     fn add(&mut self, k: &str, v: &str) -> crate::Result<()> {
         if v.is_empty() {
             return Ok(());
@@ -363,6 +385,38 @@ pub(crate) async fn update_session_playback(
     app.active_sessions
         .insert(owner.token_digest.clone(), next)
         .await;
+    broadcast_sessions(app, owner.id);
+}
+
+#[derive(Clone, Debug)]
+pub struct WsServerEvent {
+    pub target_user_id: Option<i64>,
+    pub message_type: String,
+    pub data: Value,
+}
+
+pub fn broadcast_user_data(app: &App, user_id: i64, item_id: &str, user_data: &Value) {
+    let mut item_data = user_data.clone();
+    if let Some(obj) = item_data.as_object_mut() {
+        obj.entry("ItemId".to_string())
+            .or_insert_with(|| json!(item_id));
+    }
+    let _ = app.ws_events.send(WsServerEvent {
+        target_user_id: Some(user_id),
+        message_type: "UserDataChanged".to_owned(),
+        data: json!({
+            "UserId": user_id.to_string(),
+            "UserDataList": [item_data]
+        }),
+    });
+}
+
+pub fn broadcast_sessions(app: &App, user_id: i64) {
+    let _ = app.ws_events.send(WsServerEvent {
+        target_user_id: Some(user_id),
+        message_type: "Sessions".to_owned(),
+        data: Value::Null,
+    });
 }
 
 pub fn spawn_cleanup(app: App) {
@@ -659,6 +713,15 @@ pub async fn info_public(State(app): State<App>, headers: HeaderMap) -> Json<Val
     }))
 }
 
+fn websocket_port(headers: &HeaderMap, fallback: u16) -> u16 {
+    headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(fallback)
+}
+
 pub async fn info(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
     Json(json!({
         "Id": app.server_id,
@@ -669,6 +732,7 @@ pub async fn info(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
         "HasPendingRestart": false,
         "IsShuttingDown": false,
         "SupportsLibraryMonitor": true,
+        "WebSocketPortNumber": websocket_port(&headers, app.listen_port),
         "CanSelfRestart": false,
         "CanLaunchWebBrowser": false,
         "SupportsAutoRunAtStartup": false,
@@ -952,10 +1016,12 @@ pub async fn admin_me(Extension(owner): Extension<Owner>) -> Json<Value> {
     }))
 }
 
-pub async fn sessions(
-    State(app): State<App>,
-    Extension(owner): Extension<Owner>,
-) -> crate::Result<Json<Value>> {
+pub(crate) async fn list_sessions(
+    app: &App,
+    user_id: i64,
+    is_admin: bool,
+    fallback_owner: Option<&Owner>,
+) -> crate::Result<Vec<Value>> {
     let rows: Vec<(Vec<u8>, i64, String, String, String, String, DateTime<Utc>)> = sqlx::query_as(
         "SELECT t.digest, t.user_id, u.username, t.device, t.device_name, t.client_name, t.last_used_at
          FROM access_tokens t
@@ -966,8 +1032,8 @@ pub async fn sessions(
          ORDER BY t.last_used_at DESC
          LIMIT 50",
     )
-    .bind(owner.is_admin)
-    .bind(owner.id)
+    .bind(is_admin)
+    .bind(user_id)
     .fetch_all(&app.db)
     .await?;
 
@@ -1008,17 +1074,27 @@ pub async fn sessions(
         out.push(item);
     }
     if out.is_empty() {
-        let live = app.active_sessions.get(&owner.token_digest).await;
-        out.push(session_json(
-            owner.id,
-            &owner.name,
-            &owner.device,
-            &owner.device_name,
-            &owner.client_name,
-            live.as_ref(),
-            true,
-        ));
+        if let Some(owner) = fallback_owner {
+            let live = app.active_sessions.get(&owner.token_digest).await;
+            out.push(session_json(
+                owner.id,
+                &owner.name,
+                &owner.device,
+                &owner.device_name,
+                &owner.client_name,
+                live.as_ref(),
+                true,
+            ));
+        }
     }
+    Ok(out)
+}
+
+pub async fn sessions(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+) -> crate::Result<Json<Value>> {
+    let out = list_sessions(&app, owner.id, owner.is_admin, Some(&owner)).await?;
     Ok(Json(Value::Array(out)))
 }
 

@@ -22,9 +22,9 @@ pub fn routes() -> Router<App> {
             "/Users/:user/Items/:item/PlaybackInfo",
             get(info).post(info),
         )
+        .route("/Videos/:item/stream", get(stream).head(stream))
         .route("/Videos/:item/:filename", get(stream).head(stream))
         .route("/d/*path", get(direct).head(direct))
-        .route("/Playback/BitrateTest", get(bitrate_test).head(bitrate_test))
         .route("/Sessions/Playing", post(progress))
         .route("/Sessions/Playing/Progress", post(progress))
         .route("/Sessions/Playing/Stopped", post(stopped))
@@ -235,11 +235,22 @@ async fn record_progress(app: App, owner: Owner, on_stop: bool) -> Result<Status
         Some(v) if v.eq_ignore_ascii_case("true")
     );
     let fraction = runtime.map_or(0., |n| pos as f64 / n as f64);
-    sqlx::query("INSERT INTO play_histories(user_id,version_id,part_no,file_id,position_ticks,runtime_ticks,is_played)
-        VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id,version_id,part_no) DO UPDATE SET file_id=$4,
+    let completed = fraction >= 0.90;
+    sqlx::query("INSERT INTO play_histories(user_id,version_id,part_no,file_id,position_ticks,runtime_ticks,is_played,play_count,resume_hidden)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,false) ON CONFLICT(user_id,version_id,part_no) DO UPDATE SET file_id=$4,
         position_ticks=$5,runtime_ticks=coalesce($6,play_histories.runtime_ticks),
-        is_played=play_histories.is_played OR $7,last_played_at=now()")
-        .bind(owner.id).bind(f.version_id).bind(f.part_no).bind(f.id).bind(pos).bind(runtime).bind(fraction>=0.90)
+        play_count=play_histories.play_count + CASE WHEN $7 AND NOT play_histories.is_played THEN 1 ELSE 0 END,
+        is_played=play_histories.is_played OR $7,
+        resume_hidden=CASE WHEN $5 > 0 THEN false ELSE play_histories.resume_hidden END,
+        last_played_at=now()")
+        .bind(owner.id)
+        .bind(f.version_id)
+        .bind(f.part_no)
+        .bind(f.id)
+        .bind(pos)
+        .bind(runtime)
+        .bind(completed)
+        .bind(i32::from(completed))
         .execute(&app.db).await?;
     let mut next_prewarmed = false;
     if !on_stop && fraction >= 0.85 {
@@ -271,10 +282,31 @@ async fn record_progress(app: App, owner: Owner, on_stop: bool) -> Result<Status
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn bitrate_test(Extension(owner): Extension<Owner>, method: Method) -> Result<Response> {
-    let size = owner
-        .query
-        .get("Size")
+pub(crate) async fn record_playback_payload(
+    app: App,
+    mut owner: Owner,
+    payload: Value,
+    on_stop: bool,
+) -> Result<StatusCode> {
+    if let Some(obj) = payload.as_object() {
+        owner.query = owner.query.from_json_overlay(obj)?;
+    }
+    record_progress(app, owner, on_stop).await
+}
+
+pub(crate) async fn bitrate_test(
+    req: axum::extract::Request,
+) -> Result<Response> {
+    let method = req.method().clone();
+    let size_param = req
+        .uri()
+        .query()
+        .and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k.eq_ignore_ascii_case("size"))
+                .map(|(_, v)| v.into_owned())
+        });
+    let size = size_param
         .map(|v| v.parse::<usize>().map_err(|_| BAD))
         .transpose()?
         .unwrap_or(100_000)
@@ -295,26 +327,20 @@ async fn bitrate_test(Extension(owner): Extension<Owner>, method: Method) -> Res
 #[cfg(test)]
 mod tests {
     use super::bitrate_test;
-    use crate::auth::{EmbyQuery, Owner};
-    use axum::http::{header, Method, StatusCode};
-    use axum::Extension;
+    use axum::{
+        body::Body,
+        http::{header, Method, Request, StatusCode},
+    };
 
     #[tokio::test]
     async fn bitrate_test_returns_requested_length() {
-        let owner = Owner {
-            id: 1,
-            token: "t".into(),
-            token_digest: "digest".into(),
-            ua: "ua".into(),
-            query: EmbyQuery::default(),
-            name: "owner".into(),
-            is_admin: true,
-            device: "dev".into(),
-            device_name: "Device".into(),
-            client_name: "Client".into(),
-        };
-        let resp = bitrate_test(Extension(owner), Method::HEAD).await.unwrap();
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri("/Playback/BitrateTest?Size=256")
+            .body(Body::empty())
+            .unwrap();
+        let resp = bitrate_test(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()[header::CONTENT_LENGTH], "100000");
+        assert_eq!(resp.headers()[header::CONTENT_LENGTH], "256");
     }
 }

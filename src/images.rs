@@ -328,7 +328,7 @@ async fn item_image(
         .map_err(|_| crate::UPSTREAM)
 }
 
-fn etag_matches(headers: &HeaderMap, expected_etag: &str) -> bool {
+pub(crate) fn etag_matches(headers: &HeaderMap, expected_etag: &str) -> bool {
     let Some(raw) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())

@@ -95,8 +95,8 @@ async fn bind(
     ))
 }
 
-async fn scan(State(app): State<App>, Path(root): Path<i64>) -> Result<(StatusCode, Json<Value>)> {
-    let (run, dir): (i64, String) = sqlx::query_as(
+pub(crate) async fn trigger_root_scan(app: &App, root: i64) -> Result<Option<i64>> {
+    let Some((run, dir)) = sqlx::query_as::<_, (i64, String)>(
         "WITH started AS (
         INSERT INTO scan_runs(root_id,source_revision,status)
         SELECT id,source_revision,'running' FROM scan_roots WHERE id=$1 AND enabled
@@ -106,14 +106,38 @@ async fn scan(State(app): State<App>, Path(root): Path<i64>) -> Result<(StatusCo
     .bind(root)
     .fetch_optional(&app.db)
     .await?
-    .ok_or(Error(StatusCode::CONFLICT))?;
+    else {
+        return Ok(None);
+    };
+    let app_bg = app.clone();
     tokio::spawn(async move {
-        if let Err(kind) = traverse(&app, root, run, dir).await {
+        if let Err(kind) = traverse(&app_bg, root, run, dir).await {
             let _=sqlx::query("UPDATE scan_runs SET status=CASE WHEN scanned_count>0 THEN 'partial' ELSE 'failed' END,
                 failure_kind=$2,finished_at=now() WHERE id=$1 AND status='running'")
-                .bind(run).bind(kind).execute(&app.db).await;
+                .bind(run).bind(kind).execute(&app_bg.db).await;
         }
     });
+    Ok(Some(run))
+}
+
+pub(crate) async fn trigger_all_enabled_scans(app: &App) -> Result<usize> {
+    let root_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM scan_roots WHERE enabled ORDER BY id")
+            .fetch_all(&app.db)
+            .await?;
+    let mut started = 0usize;
+    for root in root_ids {
+        if trigger_root_scan(app, root).await?.is_some() {
+            started += 1;
+        }
+    }
+    Ok(started)
+}
+
+async fn scan(State(app): State<App>, Path(root): Path<i64>) -> Result<(StatusCode, Json<Value>)> {
+    let run = trigger_root_scan(&app, root)
+        .await?
+        .ok_or(Error(StatusCode::CONFLICT))?;
     Ok((StatusCode::ACCEPTED, Json(json!({"run":run}))))
 }
 

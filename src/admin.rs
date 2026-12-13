@@ -504,6 +504,15 @@ async fn renumber_work(
         .execute(&mut *tx)
         .await?;
         sqlx::query(
+            "INSERT INTO user_favorites(user_id, work_id, created_at)
+             SELECT user_id, $2, created_at FROM user_favorites WHERE work_id = $1
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(work_id)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
             "UPDATE media_works SET is_favorite = is_favorite OR coalesce((SELECT is_favorite FROM media_works WHERE id=$1), false) WHERE id=$2",
         )
         .bind(work_id)
@@ -738,10 +747,12 @@ struct FavoriteRequest {
 
 async fn toggle_favorite(
     State(app): State<App>,
+    Extension(owner): Extension<Owner>,
     Path(raw_id): Path<String>,
     Json(req): Json<FavoriteRequest>,
 ) -> Result<Json<Value>> {
     let work_id = parse_work_id(&raw_id)?;
+    let mut tx = app.db.begin().await?;
     let next: Option<bool> = sqlx::query_scalar(
         "UPDATE media_works
          SET is_favorite = coalesce($2, NOT is_favorite),
@@ -751,11 +762,25 @@ async fn toggle_favorite(
     )
     .bind(work_id)
     .bind(req.favorite)
-    .fetch_optional(&app.db)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some(is_favorite) = next else {
         return Err(MISSING);
     };
+    if is_favorite {
+        sqlx::query("INSERT INTO user_favorites(user_id, work_id) VALUES($1, $2) ON CONFLICT DO NOTHING")
+            .bind(owner.id)
+            .bind(work_id)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query("DELETE FROM user_favorites WHERE user_id = $1 AND work_id = $2")
+            .bind(owner.id)
+            .bind(work_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(Json(json!({ "work_id": work_id, "is_favorite": is_favorite })))
 }
 
@@ -890,6 +915,7 @@ struct BatchWorksRequest {
 
 async fn batch_update_works(
     State(app): State<App>,
+    Extension(owner): Extension<Owner>,
     Json(req): Json<BatchWorksRequest>,
 ) -> Result<Json<Value>> {
     let ids: Vec<i64> = req
@@ -912,6 +938,23 @@ async fn batch_update_works(
         .bind(fav)
         .execute(&mut *tx)
         .await?;
+        if fav {
+            sqlx::query(
+                "INSERT INTO user_favorites(user_id, work_id)
+                 SELECT $1, unnest($2::bigint[])
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(owner.id)
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM user_favorites WHERE user_id = $1 AND work_id = ANY($2)")
+                .bind(owner.id)
+                .bind(&ids)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     if let Some(add_name) = req.add_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         for &wid in &ids {
