@@ -93,6 +93,120 @@ pub(crate) fn stable_tag_id(prefix: &str, name: &str) -> String {
     format!("{prefix}_{:016x}", xxh3_64(name.as_bytes()))
 }
 
+pub(crate) const SUBLIB_ROOT_ID: &str = "lib_root";
+
+/// 从文件逻辑路径提取所属扫描根目录下的第一级子目录名；直接位于根目录下的文件返回空串 `""`。
+pub(crate) fn sublibrary_name_from_paths<'a>(root_path: &str, logical_path: &'a str) -> Option<&'a str> {
+    let base = root_path.trim_end_matches('/');
+    let rel = logical_path.strip_prefix(base)?.strip_prefix('/')?;
+    if rel.is_empty() {
+        return None;
+    }
+    Some(match rel.split_once('/') {
+        Some((first, _)) => first,
+        None => "",
+    })
+}
+
+pub(crate) fn sublibrary_id(raw_name: &str) -> String {
+    if raw_name.is_empty() {
+        SUBLIB_ROOT_ID.to_owned()
+    } else {
+        format!("lib_dir_{:016x}", xxh3_64(raw_name.as_bytes()))
+    }
+}
+
+pub(crate) fn sublibrary_display_name(raw_name: &str) -> &str {
+    if raw_name.is_empty() {
+        "根目录"
+    } else {
+        raw_name
+    }
+}
+
+pub(crate) fn sublibrary_id_from_paths(root_path: &str, logical_path: &str) -> String {
+    sublibrary_name_from_paths(root_path, logical_path)
+        .map(sublibrary_id)
+        .unwrap_or_else(|| "movies".to_owned())
+}
+
+pub(crate) fn is_sublibrary_id(id: &str) -> bool {
+    id == SUBLIB_ROOT_ID || id.starts_with("lib_dir_")
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SubLibrary {
+    pub id: String,
+    pub raw_name: String,
+    pub name: String,
+    pub count: i64,
+    pub tag_rev: i64,
+}
+
+pub(crate) const SUBLIB_SQL_FROM_FILES: &str = "CASE
+    WHEN position('/' in substring(pf.logical_path from length(pf.root_path) + 2)) > 0
+    THEN split_part(substring(pf.logical_path from length(pf.root_path) + 2), '/', 1)
+    ELSE ''
+END";
+
+pub(crate) async fn list_sublibraries(
+    db: &sqlx::PgPool,
+    published_only: bool,
+) -> Result<Vec<SubLibrary>> {
+    let rows: Vec<(String, i64, i64)> = if published_only {
+        sqlx::query_as(&format!(
+            "SELECT sub_name, COUNT(DISTINCT work_id)::bigint AS item_count,
+                    COALESCE(MAX(work_id), 0)::bigint AS tag_rev
+             FROM (
+                 SELECT pf.work_id, {SUBLIB_SQL_FROM_FILES} AS sub_name
+                 FROM playable_files pf
+                 WHERE pf.part_no = 1
+             ) t
+             GROUP BY sub_name
+             ORDER BY (sub_name = '') ASC, sub_name ASC"
+        ))
+        .fetch_all(db)
+        .await?
+    } else {
+        sqlx::query_as(&format!(
+            "SELECT sub_name, COUNT(DISTINCT work_id)::bigint AS item_count,
+                    COALESCE(MAX(work_id), 0)::bigint AS tag_rev
+             FROM (
+                 SELECT v.work_id, {SUBLIB_SQL_FROM_FILES} AS sub_name
+                 FROM active_files pf
+                 JOIN media_versions v ON v.id = pf.version_id
+                 WHERE pf.part_no = 1
+             ) t
+             GROUP BY sub_name
+             ORDER BY (sub_name = '') ASC, sub_name ASC"
+        ))
+        .fetch_all(db)
+        .await?
+    };
+
+    Ok(rows
+        .into_iter()
+        .map(|(raw_name, count, tag_rev)| SubLibrary {
+            id: sublibrary_id(&raw_name),
+            name: sublibrary_display_name(&raw_name).to_owned(),
+            raw_name,
+            count,
+            tag_rev,
+        })
+        .collect())
+}
+
+pub(crate) async fn find_sublibrary_by_id(
+    db: &sqlx::PgPool,
+    lib_id: &str,
+    published_only: bool,
+) -> Result<Option<SubLibrary>> {
+    Ok(list_sublibraries(db, published_only)
+        .await?
+        .into_iter()
+        .find(|lib| lib.id == lib_id))
+}
+
 fn split_csv_or_pipe(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or("")
         .split(['|', ','])
@@ -122,6 +236,7 @@ pub struct Source {
     pub version_id: i64,
     pub part_no: i32,
     pub logical_path: String,
+    pub root_path: String,
     pub size_bytes: Option<i64>,
     pub container: String,
     pub subtitles: DbJson<Vec<Subtitle>>,
@@ -435,7 +550,7 @@ fn movie(app: &App, owner: &Owner, files: &[Source], meta: Option<&WorkMeta>, de
         "Type": "Movie",
         "MediaType": "Video",
         "IsFolder": false,
-        "ParentId": "movies",
+        "ParentId": sublibrary_id_from_paths(&first.root_path, &first.logical_path),
         "LocationType": "FileSystem",
         "Container": first.container,
         "PrimaryImageAspectRatio": 0.6667,
@@ -538,11 +653,29 @@ pub(crate) async fn render_works_by_ids(
 fn folder(app: &App) -> Value {
     json!({"Id":"movies","Name":"私人影片","Type":"CollectionFolder","CollectionType":"movies","IsFolder":true,"ServerId":app.server_id})
 }
+fn sublibrary_folder(app: &App, lib: &SubLibrary) -> Value {
+    json!({
+        "Id": lib.id,
+        "Name": lib.name,
+        "Type": "CollectionFolder",
+        "CollectionType": "movies",
+        "IsFolder": true,
+        "ServerId": app.server_id,
+        "ImageTags": { "Primary": format!("{}_{}", lib.id, lib.tag_rev) }
+    })
+}
 async fn root(State(app): State<App>) -> Json<Value> {
     Json(folder(&app))
 }
-async fn views(State(app): State<App>) -> Json<Value> {
-    Json(json!({"Items":[folder(&app)],"StartIndex":0,"TotalRecordCount":1}))
+async fn views(State(app): State<App>) -> Result<Json<Value>> {
+    let libs = list_sublibraries(&app.db, true).await?;
+    let items: Vec<Value> = if libs.is_empty() {
+        vec![folder(&app)]
+    } else {
+        libs.iter().map(|lib| sublibrary_folder(&app, lib)).collect()
+    };
+    let total = items.len();
+    Ok(Json(json!({"Items": items, "StartIndex": 0, "TotalRecordCount": total})))
 }
 
 /// 将 `GenreIds` / `StudioIds` / `PersonIds` / `Genres` / `Studios` / `Persons` 中的 ID 还原为真实名称。
@@ -671,11 +804,20 @@ async fn list(app: &App, owner: &Owner, force_resume: bool) -> Result<Value> {
             .await;
     }
 
-    if let Some(parent) = q.get("ParentId").filter(|p| !p.is_empty()) {
-        if !matches!(parent, "movies" | "root") {
+    let sublib_raw: Option<String> = if let Some(parent) = q.get("ParentId").filter(|p| !p.is_empty()) {
+        if is_sublibrary_id(parent) {
+            let Some(lib) = find_sublibrary_by_id(&app.db, parent, true).await? else {
+                return Ok(json!({"Items":[],"StartIndex":start,"TotalRecordCount":0}));
+            };
+            Some(lib.raw_name)
+        } else if matches!(parent, "movies" | "root") {
+            None
+        } else {
             return Ok(json!({"Items":[],"StartIndex":start,"TotalRecordCount":0}));
         }
-    }
+    } else {
+        None
+    };
 
     let mut types: HashSet<&str> = q
         .get("IncludeItemTypes")
@@ -800,6 +942,16 @@ async fn list(app: &App, owner: &Owner, force_resume: bool) -> Result<Value> {
             "w.publication_state = 'published'
              AND EXISTS (SELECT 1 FROM playable_files pf WHERE pf.work_id = w.id AND pf.part_no = 1)",
         );
+        if let Some(raw_sub) = &sublib_raw {
+            let p = sql.bind(raw_sub.clone())?;
+            sql.push(&format!(
+                " AND EXISTS (
+                    SELECT 1 FROM playable_files pf
+                    WHERE pf.work_id = w.id AND pf.part_no = 1
+                      AND {SUBLIB_SQL_FROM_FILES} = {p}
+                )"
+            ));
+        }
         if let Some(ids) = &explicit_ids {
             sql.push_bind_push(" AND w.id = ANY(", ids.clone(), ")")?;
         }
@@ -937,13 +1089,21 @@ async fn list(app: &App, owner: &Owner, force_resume: bool) -> Result<Value> {
 }
 
 async fn counts(State(app): State<App>, Extension(owner): Extension<Owner>) -> Result<Json<Value>> {
-    let movies: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM media_works w
-         WHERE w.publication_state='published'
-           AND EXISTS (SELECT 1 FROM playable_files WHERE work_id=w.id AND part_no=1)",
-    )
-    .fetch_one(&app.db)
-    .await?;
+    let parent = owner.query.get("ParentId").unwrap_or("");
+    let movies: i64 = if is_sublibrary_id(parent) {
+        match find_sublibrary_by_id(&app.db, parent, true).await? {
+            Some(lib) => lib.count,
+            None => 0,
+        }
+    } else {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM media_works w
+             WHERE w.publication_state='published'
+               AND EXISTS (SELECT 1 FROM playable_files WHERE work_id=w.id AND part_no=1)",
+        )
+        .fetch_one(&app.db)
+        .await?
+    };
     let box_sets: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM collections WHERE $1 OR user_id IS NULL OR user_id = $2",
     )
@@ -1027,6 +1187,12 @@ async fn detail(State(app): State<App>, Extension(owner): Extension<Owner>) -> R
     let item = owner.query.get("ItemId").ok_or(BAD)?;
     if item == "movies" || item == "root" {
         return Ok(Json(folder(&app)));
+    }
+    if is_sublibrary_id(item) {
+        let lib = find_sublibrary_by_id(&app.db, item, true)
+            .await?
+            .ok_or(MISSING)?;
+        return Ok(Json(sublibrary_folder(&app, &lib)));
     }
     if item.starts_with("pl_") || item.starts_with("col_") {
         return Ok(Json(emby_compat::get_list_detail(&app, &owner, item).await?));
@@ -1371,5 +1537,29 @@ mod tests {
         assert!(played_clause.contains("ph.user_id = $5"));
 
         assert_ne!(stable_tag_id("genre", "剧情"), stable_tag_id("studio", "剧情"));
+    }
+
+    #[test]
+    fn extracts_first_level_sublibrary_names_and_ids() {
+        assert_eq!(
+            super::sublibrary_name_from_paths("/🏷️我的115/所有/其他", "/🏷️我的115/所有/其他/待看/abc.mp4"),
+            Some("待看")
+        );
+        assert_eq!(
+            super::sublibrary_name_from_paths(
+                "/🏷️我的115/所有/其他",
+                "/🏷️我的115/所有/其他/收藏/2025/SSIS-001.mp4"
+            ),
+            Some("收藏")
+        );
+        assert_eq!(
+            super::sublibrary_name_from_paths("/🏷️我的115/所有/其他", "/🏷️我的115/所有/其他/root.mp4"),
+            Some("")
+        );
+        assert_eq!(super::sublibrary_id(""), "lib_root");
+        assert!(super::sublibrary_id("待看").starts_with("lib_dir_"));
+        assert_ne!(super::sublibrary_id("待看"), super::sublibrary_id("收藏"));
+        assert_eq!(super::sublibrary_display_name(""), "根目录");
+        assert_eq!(super::sublibrary_display_name("待看"), "待看");
     }
 }

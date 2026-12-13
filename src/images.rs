@@ -220,6 +220,51 @@ async fn find_ready_image(
     Ok(None)
 }
 
+async fn resolve_library_cover_work_id(app: &App, item_id: &str) -> Result<Option<i64>> {
+    if matches!(item_id, "movies" | "root") {
+        return Ok(sqlx::query_scalar(
+            "SELECT w.id
+             FROM media_works w
+             WHERE w.publication_state = 'published'
+               AND EXISTS (SELECT 1 FROM playable_files pf WHERE pf.work_id = w.id AND pf.part_no = 1)
+               AND EXISTS (
+                   SELECT 1 FROM media_images mi
+                   WHERE mi.work_id = w.id AND mi.status = 'ready'
+                     AND mi.kind IN ('poster', 'thumb', 'preview_still')
+               )
+             ORDER BY w.updated_at DESC, w.id DESC
+             LIMIT 1",
+        )
+        .fetch_optional(&app.db)
+        .await?);
+    }
+    let Some(lib) = crate::library::find_sublibrary_by_id(&app.db, item_id, true).await? else {
+        return Ok(None);
+    };
+    let sql = format!(
+        "SELECT w.id
+         FROM media_works w
+         WHERE w.publication_state = 'published'
+           AND EXISTS (
+               SELECT 1 FROM playable_files pf
+               WHERE pf.work_id = w.id AND pf.part_no = 1
+                 AND {} = $1
+           )
+           AND EXISTS (
+               SELECT 1 FROM media_images mi
+               WHERE mi.work_id = w.id AND mi.status = 'ready'
+                 AND mi.kind IN ('poster', 'thumb', 'preview_still')
+           )
+         ORDER BY w.updated_at DESC, w.id DESC
+         LIMIT 1",
+        crate::library::SUBLIB_SQL_FROM_FILES
+    );
+    Ok(sqlx::query_scalar(&sql)
+        .bind(lib.raw_name)
+        .fetch_optional(&app.db)
+        .await?)
+}
+
 async fn item_image(
     State(app): State<App>,
     Extension(owner): Extension<Owner>,
@@ -228,11 +273,19 @@ async fn item_image(
     method: Method,
 ) -> Result<Response> {
     let raw_item = params.get("item").ok_or(BAD)?;
-    let work_id: i64 = raw_item
-        .strip_prefix("work_")
-        .unwrap_or(raw_item)
-        .parse()
-        .map_err(|_| BAD)?;
+    let work_id: i64 = if matches!(raw_item.as_str(), "movies" | "root")
+        || crate::library::is_sublibrary_id(raw_item)
+    {
+        resolve_library_cover_work_id(&app, raw_item)
+            .await?
+            .ok_or(MISSING)?
+    } else {
+        raw_item
+            .strip_prefix("work_")
+            .unwrap_or(raw_item)
+            .parse()
+            .map_err(|_| BAD)?
+    };
     let image_type = params
         .get("image_type")
         .map(|s| s.to_ascii_lowercase())

@@ -2,9 +2,9 @@
 
 use crate::{
     auth::Owner,
-    images,
+    images, library,
     net::{self, NetClient, ScrapingNetworkConfig, SITE_ORDER},
-    recognizer,
+    recognizer, scanner,
     sites,
     subtitles,
     App, Error, Result, BAD, MISSING,
@@ -37,6 +37,10 @@ pub fn routes() -> Router<App> {
         .route(
             "/settings/scraping",
             get(get_scraping_settings).post(save_scraping_settings),
+        )
+        .route(
+            "/settings/sync",
+            get(get_sync_settings).post(save_sync_settings),
         )
         .route("/settings/scraping/test", post(test_scraping_settings))
         .route("/cache/stats", get(get_cache_stats))
@@ -72,8 +76,30 @@ async fn list_works(
     let quick_filter = q.get("Filter").unwrap_or("");
     let sort_mode = q.get("Sort").unwrap_or("recent");
     let seed = q.get("Seed").unwrap_or("0");
+    let sublib_raw: Option<String> = match q.get("Library").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lib_id) if library::is_sublibrary_id(lib_id) => {
+            match library::find_sublibrary_by_id(&app.db, lib_id, false).await? {
+                Some(lib) => Some(lib.raw_name),
+                None => {
+                    return Ok(Json(json!({
+                        "Items": [],
+                        "StartIndex": start,
+                        "TotalRecordCount": 0
+                    })));
+                }
+            }
+        }
+        Some("movies") | Some("root") | None => None,
+        Some(_) => {
+            return Ok(Json(json!({
+                "Items": [],
+                "StartIndex": start,
+                "TotalRecordCount": 0
+            })));
+        }
+    };
 
-    let total: i64 = sqlx::query_scalar(
+    let total_sql = format!(
         "SELECT count(*) FROM media_works w
          WHERE ($1 = 'all' OR w.publication_state = $1)
            AND (NOT $3 OR w.is_favorite)
@@ -94,6 +120,12 @@ async fn list_works(
                    WHERE v.work_id=w.id AND h.user_id=$6 AND h.is_played
                ))
            )
+           AND ($7::text IS NULL OR EXISTS (
+               SELECT 1 FROM media_versions v
+               JOIN active_files pf ON pf.version_id = v.id
+               WHERE v.work_id = w.id AND pf.part_no = 1
+                 AND {} = $7
+           ))
            AND EXISTS (
                SELECT 1 FROM media_versions v
                JOIN active_files f ON f.version_id = v.id
@@ -114,17 +146,20 @@ async fn list_works(
                    WHERE wct.work_id = w.id AND strpos(lower(ct.name), lower($2)) > 0
                )
            )",
-    )
-    .bind(state)
-    .bind(term)
-    .bind(favorite_only)
-    .bind(tag_filter)
-    .bind(quick_filter)
-    .bind(owner.id)
-    .fetch_one(&app.db)
-    .await?;
+        library::SUBLIB_SQL_FROM_FILES
+    );
+    let total: i64 = sqlx::query_scalar(&total_sql)
+        .bind(state)
+        .bind(term)
+        .bind(favorite_only)
+        .bind(tag_filter)
+        .bind(quick_filter)
+        .bind(owner.id)
+        .bind(sublib_raw.as_deref())
+        .fetch_one(&app.db)
+        .await?;
 
-    let rows: Vec<Value> = sqlx::query_scalar(
+    let rows_sql = format!(
         "SELECT jsonb_build_object(
             'Id', 'work_' || w.id,
             'WorkId', w.id,
@@ -191,6 +226,12 @@ async fn list_works(
                    WHERE v.work_id=w.id AND h.user_id=$5 AND h.is_played
                ))
            )
+           AND ($11::text IS NULL OR EXISTS (
+               SELECT 1 FROM media_versions v
+               JOIN active_files pf ON pf.version_id = v.id
+               WHERE v.work_id = w.id AND pf.part_no = 1
+                 AND {} = $11
+           ))
            AND EXISTS (
                SELECT 1 FROM media_versions v
                JOIN active_files f ON f.version_id = v.id
@@ -222,19 +263,22 @@ async fn list_works(
            CASE WHEN $9 = 'random' THEN md5(w.id::text || ':' || $10) ELSE '' END ASC,
            w.updated_at DESC, w.id DESC
          OFFSET $3 LIMIT $4",
-    )
-    .bind(state)
-    .bind(term)
-    .bind(i64::from(start))
-    .bind(i64::from(limit))
-    .bind(owner.id)
-    .bind(favorite_only)
-    .bind(tag_filter)
-    .bind(quick_filter)
-    .bind(sort_mode)
-    .bind(seed)
-    .fetch_all(&app.db)
-    .await?;
+        library::SUBLIB_SQL_FROM_FILES
+    );
+    let rows: Vec<Value> = sqlx::query_scalar(&rows_sql)
+        .bind(state)
+        .bind(term)
+        .bind(i64::from(start))
+        .bind(i64::from(limit))
+        .bind(owner.id)
+        .bind(favorite_only)
+        .bind(tag_filter)
+        .bind(quick_filter)
+        .bind(sort_mode)
+        .bind(seed)
+        .bind(sublib_raw.as_deref())
+        .fetch_all(&app.db)
+        .await?;
 
     Ok(Json(json!({
         "Items": rows,
@@ -682,6 +726,47 @@ async fn save_scraping_settings(
     Ok(Json(saved.redacted_view()))
 }
 
+async fn sync_settings_response(
+    app: &App,
+    cfg: scanner::SyncScheduleConfig,
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    let last_started_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT max(sr.started_at)
+         FROM scan_runs sr
+         JOIN scan_roots r ON r.id = sr.root_id
+         WHERE r.enabled",
+    )
+    .fetch_optional(&app.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .flatten();
+    Ok(Json(json!({
+        "enabled": cfg.enabled,
+        "interval_minutes": cfg.interval_minutes,
+        "last_started_at": last_started_at
+    })))
+}
+
+async fn get_sync_settings(
+    State(app): State<App>,
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    let cfg = scanner::load_sync_schedule(&app.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sync_settings_response(&app, cfg).await
+}
+
+async fn save_sync_settings(
+    State(app): State<App>,
+    Json(cfg): Json<scanner::SyncScheduleConfig>,
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    let saved = scanner::save_sync_schedule(&app.db, cfg)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    app.sync_notify.notify_one();
+    sync_settings_response(&app, saved).await
+}
+
 async fn get_cache_stats(
     State(app): State<App>,
 ) -> std::result::Result<Json<Value>, (StatusCode, String)> {
@@ -899,7 +984,12 @@ async fn list_custom_tags(State(app): State<App>) -> Result<Json<Value>> {
     )
     .fetch_all(&app.db)
     .await?;
-    Ok(Json(json!({ "favorite_count": favorite_count, "tags": tags })))
+    let libraries: Vec<Value> = library::list_sublibraries(&app.db, false)
+        .await?
+        .into_iter()
+        .map(|lib| json!({ "id": lib.id, "name": lib.name, "count": lib.count }))
+        .collect();
+    Ok(Json(json!({ "favorite_count": favorite_count, "tags": tags, "libraries": libraries })))
 }
 
 #[derive(Deserialize)]

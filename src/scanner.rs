@@ -10,13 +10,138 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use sqlx::PgPool;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+pub const SYNC_CONFIG_KEY: &str = "sync_schedule";
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sync_interval_minutes() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncScheduleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_sync_interval_minutes")]
+    pub interval_minutes: u32,
+}
+
+impl Default for SyncScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_minutes: default_sync_interval_minutes(),
+        }
+    }
+}
+
+impl SyncScheduleConfig {
+    pub fn validate(&mut self) {
+        self.interval_minutes = self.interval_minutes.clamp(5, 1440);
+    }
+}
+
+pub async fn load_sync_schedule(db: &PgPool) -> anyhow::Result<SyncScheduleConfig> {
+    let row: Option<sqlx::types::Json<SyncScheduleConfig>> =
+        sqlx::query_scalar("SELECT value FROM system_configs WHERE key=$1")
+            .bind(SYNC_CONFIG_KEY)
+            .fetch_optional(db)
+            .await?;
+    let mut cfg = row.map(|j| j.0).unwrap_or_default();
+    cfg.validate();
+    Ok(cfg)
+}
+
+pub async fn save_sync_schedule(
+    db: &PgPool,
+    mut cfg: SyncScheduleConfig,
+) -> anyhow::Result<SyncScheduleConfig> {
+    cfg.validate();
+    sqlx::query(
+        "INSERT INTO system_configs(key,value,updated_at) VALUES($1,$2,now())
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
+    )
+    .bind(SYNC_CONFIG_KEY)
+    .bind(sqlx::types::Json(&cfg))
+    .execute(db)
+    .await?;
+    Ok(cfg)
+}
+
+fn compute_next_auto_sync_delay(
+    last_started: Option<DateTime<Utc>>,
+    interval_minutes: u32,
+    now: DateTime<Utc>,
+) -> Duration {
+    let interval = ChronoDuration::minutes(i64::from(interval_minutes.clamp(5, 1440)));
+    match last_started {
+        None => Duration::from_secs(15),
+        Some(prev) => {
+            let due = prev + interval;
+            if due <= now {
+                Duration::from_secs(5)
+            } else {
+                (due - now).to_std().unwrap_or_else(|_| Duration::from_secs(60))
+            }
+        }
+    }
+}
+
+pub fn spawn_auto_sync(app: App) {
+    tokio::spawn(async move {
+        // 服务刚启动时等待数据库与小雅 AList 就绪后再进入定时循环。
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        loop {
+            let cfg = load_sync_schedule(&app.db).await.unwrap_or_default();
+            if !cfg.enabled {
+                app.sync_notify.notified().await;
+                continue;
+            }
+            let last_started: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT max(sr.started_at)
+                 FROM scan_runs sr
+                 JOIN scan_roots r ON r.id = sr.root_id
+                 WHERE r.enabled",
+            )
+            .fetch_optional(&app.db)
+            .await
+            .ok()
+            .flatten();
+
+            let delay = compute_next_auto_sync_delay(last_started, cfg.interval_minutes, Utc::now());
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {
+                    match trigger_all_enabled_scans(&app).await {
+                        Ok(started) if started > 0 => {
+                            println!("[AUTO SYNC] 已按 {} 分钟周期自动触发 {started} 个根目录增量同步", cfg.interval_minutes);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!("[AUTO SYNC] 定时增量同步触发失败: {}", err.0);
+                        }
+                    }
+                }
+                _ = app.sync_notify.notified() => {}
+            }
+        }
+    });
+}
 
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/roots", get(roots))
+        .route("/roots/scan-all", post(scan_all))
         .route("/roots/:id/scan", post(scan))
         .route("/pending", get(pending))
         .route("/files/:id/bind", post(bind))
@@ -139,6 +264,11 @@ async fn scan(State(app): State<App>, Path(root): Path<i64>) -> Result<(StatusCo
         .await?
         .ok_or(Error(StatusCode::CONFLICT))?;
     Ok((StatusCode::ACCEPTED, Json(json!({"run":run}))))
+}
+
+async fn scan_all(State(app): State<App>) -> Result<Json<Value>> {
+    let started = trigger_all_enabled_scans(&app).await?;
+    Ok(Json(json!({ "started": started })))
 }
 
 type ScanResult<T> = std::result::Result<T, &'static str>;
@@ -389,6 +519,10 @@ async fn finish(
     sqlx::query("UPDATE media_files SET availability='active' WHERE root_id=$1 AND last_seen_run_id=$2 AND availability='missing'")
         .bind(root).bind(run).execute(&mut *tx).await?;
 
+    // 在新绑定前，先识别同一根目录下跨子目录移动的文件（如 从 待看 挪到 收藏），保留原作品映射、播放记录与在线字幕。
+    let moved_expired = reconcile_moved_files(&mut tx, root, &recognized).await?;
+    expired.extend(moved_expired);
+
     // 对未锁定且尚未绑定的有效文件执行自动归组与刮削入队。
     let mut works_to_scrape = Vec::<i64>::new();
     for (file_id, info) in recognized {
@@ -510,4 +644,196 @@ async fn finish(
         app.alist.invalidate(path).await
     }
     Ok(())
+}
+
+async fn find_unique_missing_move_candidate(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    root: i64,
+    remote_id: Option<&str>,
+    size_bytes: Option<i64>,
+    container: &str,
+    file_name: &str,
+) -> sqlx::Result<Option<(i64, String, i64, i32, bool)>> {
+    if let Some(rid) = remote_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let by_remote: Vec<(i64, String, i64, i32, bool)> = sqlx::query_as(
+            "SELECT id, logical_path, version_id, part_no, binding_locked
+             FROM media_files
+             WHERE root_id = $1
+               AND availability = 'missing'
+               AND version_id IS NOT NULL
+               AND remote_id = $2
+             LIMIT 2",
+        )
+        .bind(root)
+        .bind(rid)
+        .fetch_all(&mut **tx)
+        .await?;
+        if by_remote.len() == 1 {
+            return Ok(by_remote.into_iter().next());
+        }
+    }
+    if let Some(size) = size_bytes.filter(|s| *s > 0) {
+        let by_feature: Vec<(i64, String, i64, i32, bool)> = sqlx::query_as(
+            "SELECT id, logical_path, version_id, part_no, binding_locked
+             FROM media_files
+             WHERE root_id = $1
+               AND availability = 'missing'
+               AND version_id IS NOT NULL
+               AND container = $2
+               AND size_bytes = $3
+               AND regexp_replace(logical_path, '^.*/', '') = $4
+             LIMIT 2",
+        )
+        .bind(root)
+        .bind(container)
+        .bind(size)
+        .bind(file_name)
+        .fetch_all(&mut **tx)
+        .await?;
+        if by_feature.len() == 1 {
+            return Ok(by_feature.into_iter().next());
+        }
+    }
+    Ok(None)
+}
+
+async fn reconcile_moved_files(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    root: i64,
+    recognized: &[(i64, Recognition)],
+) -> sqlx::Result<Vec<String>> {
+    let mut expired_paths = Vec::new();
+    for &(new_file_id, _) in recognized {
+        let row: Option<(String, Option<String>, Option<i64>, String, bool, Option<i64>)> =
+            sqlx::query_as(
+                "SELECT logical_path, remote_id, size_bytes, container, binding_locked, version_id
+                 FROM media_files
+                 WHERE id = $1 AND availability = 'active'",
+            )
+            .bind(new_file_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        let Some((new_path, remote_id, size_bytes, container, binding_locked, version_id)) = row
+        else {
+            continue;
+        };
+        if binding_locked || version_id.is_some() {
+            continue;
+        }
+        let file_name = new_path.rsplit('/').next().unwrap_or(&new_path);
+        let Some((old_file_id, old_path, old_version_id, old_part_no, old_locked)) =
+            find_unique_missing_move_candidate(
+                tx,
+                root,
+                remote_id.as_deref(),
+                size_bytes,
+                &container,
+                file_name,
+            )
+            .await?
+        else {
+            continue;
+        };
+
+        let slot_occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM media_files
+                WHERE version_id = $1 AND part_no = $2 AND availability = 'active' AND id <> $3
+            )",
+        )
+        .bind(old_version_id)
+        .bind(old_part_no)
+        .bind(new_file_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if slot_occupied {
+            continue;
+        }
+
+        // 迁移原文件关联的在线下载字幕（网盘本地字幕将在后续 tracks 对账中按新路径写入）。
+        sqlx::query("UPDATE media_subtitles SET file_id = $1 WHERE file_id = $2 AND source <> 'alist'")
+            .bind(new_file_id)
+            .bind(old_file_id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM media_subtitles WHERE file_id = $1")
+            .bind(old_file_id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("UPDATE play_histories SET file_id = $1 WHERE file_id = $2")
+            .bind(new_file_id)
+            .bind(old_file_id)
+            .execute(&mut **tx)
+            .await?;
+
+        sqlx::query(
+            "UPDATE media_files
+             SET version_id = $2, part_no = $3, match_state = 'bound', binding_locked = $4, match_reason = NULL
+             WHERE id = $1",
+        )
+        .bind(new_file_id)
+        .bind(old_version_id)
+        .bind(old_part_no)
+        .bind(old_locked)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query("DELETE FROM media_files WHERE id = $1")
+            .bind(old_file_id)
+            .execute(&mut **tx)
+            .await?;
+
+        sqlx::query(
+            "UPDATE media_works w
+             SET updated_at = now()
+             FROM media_versions v
+             WHERE v.id = $1 AND w.id = v.work_id",
+        )
+        .bind(old_version_id)
+        .execute(&mut **tx)
+        .await?;
+
+        expired_paths.push(old_path);
+    }
+    Ok(expired_paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_next_auto_sync_delay, SyncScheduleConfig};
+    use chrono::{Duration as ChronoDuration, Utc};
+    use std::time::Duration;
+
+    #[test]
+    fn sync_schedule_config_clamps_bounds() {
+        let mut low = SyncScheduleConfig {
+            enabled: true,
+            interval_minutes: 1,
+        };
+        low.validate();
+        assert_eq!(low.interval_minutes, 5);
+
+        let mut high = SyncScheduleConfig {
+            enabled: false,
+            interval_minutes: 9999,
+        };
+        high.validate();
+        assert_eq!(high.interval_minutes, 1440);
+    }
+
+    #[test]
+    fn computes_auto_sync_delay_from_last_scan() {
+        let now = Utc::now();
+        assert_eq!(
+            compute_next_auto_sync_delay(None, 30, now),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            compute_next_auto_sync_delay(Some(now - ChronoDuration::minutes(35)), 30, now),
+            Duration::from_secs(5)
+        );
+        let remaining =
+            compute_next_auto_sync_delay(Some(now - ChronoDuration::minutes(10)), 30, now);
+        assert!(remaining >= Duration::from_secs(1195) && remaining <= Duration::from_secs(1205));
+    }
 }

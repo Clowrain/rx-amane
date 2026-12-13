@@ -103,10 +103,11 @@ export const adminApi = {
   },
   getMe: () => request('/api/admin/auth/me'),
   logout: () => request('/Sessions/Logout', {}),
-  async listMedia({ keyword = '', limit = 30, offset = 0, state = 'all', favorite = false, tag = '', filter = '', sort = 'recent', seed = '0' }, options) {
+  async listMedia({ keyword = '', limit = 30, offset = 0, state = 'all', favorite = false, tag = '', library = '', filter = '', sort = 'recent', seed = '0' }, options) {
     const params = { SearchTerm: keyword, Limit: limit, StartIndex: offset, State: state, Sort: sort }
     if (favorite) params.Favorite = 'true'
     if (tag) params.Tag = tag
+    if (library) params.Library = library
     if (filter) params.Filter = filter
     if (sort === 'random') params.Seed = String(seed)
     const query = new URLSearchParams(params)
@@ -133,6 +134,9 @@ export const adminApi = {
   bindSubtitle: (fileId, candidateId) => request(`/api/admin/files/${fileId}/subtitles/bind`, { candidate_id: candidateId }),
   getScrapingSettings: () => request('/api/admin/settings/scraping'),
   saveScrapingSettings: (cfg) => request('/api/admin/settings/scraping', cfg),
+  getSyncSettings: () => request('/api/admin/settings/sync'),
+  saveSyncSettings: (cfg) => request('/api/admin/settings/sync', cfg),
+  scanAllRoots: () => request('/api/admin/roots/scan-all', {}),
   testScrapingSettings: (site) => request('/api/admin/settings/scraping/test', site ? { site } : {}),
   getCacheStats: () => request('/api/admin/cache/stats'),
   cleanupCache: (mode = 'orphans') => request('/api/admin/cache/cleanup', { mode }),

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { ArrowUp, CheckSquare, ChevronLeft, ChevronRight, Film, Heart, Search, Shuffle, Tag, X } from 'lucide-vue-next'
+import { ArrowUp, CheckSquare, ChevronLeft, ChevronRight, Film, Folder, Heart, Search, Shuffle, Tag, X } from 'lucide-vue-next'
 import { adminApi } from '../api/admin'
 import { useToast } from '../composables/useToast'
 import PosterCard from './poster-wall/PosterCard.vue'
@@ -16,10 +16,11 @@ const offset = ref(0)
 const pageSize = 30
 const favoriteOnly = ref(false)
 const activeTag = ref('')
+const activeLibrary = ref('')
 const quickFilter = ref('')
 const sortMode = ref('recent')
 const randomSeed = ref(1)
-const tagMeta = ref({ favorite_count: 0, tags: [] })
+const tagMeta = ref({ favorite_count: 0, tags: [], libraries: [] })
 
 const batchMode = ref(false)
 const selectedIds = ref([])
@@ -42,6 +43,10 @@ function resetAndLoad() {
 }
 function toggleTag(name) {
   activeTag.value = activeTag.value === name ? '' : name
+  offset.value = 0
+}
+function toggleLibrary(id) {
+  activeLibrary.value = activeLibrary.value === id ? '' : id
   offset.value = 0
 }
 function setFilter(val) {
@@ -68,7 +73,15 @@ function selectAllVisible() {
 
 async function loadTags() {
   try {
-    tagMeta.value = await adminApi.listTags()
+    const res = await adminApi.listTags()
+    tagMeta.value = {
+      favorite_count: res.favorite_count || 0,
+      tags: res.tags || [],
+      libraries: res.libraries || []
+    }
+    if (activeLibrary.value && !tagMeta.value.libraries.some(lib => lib.id === activeLibrary.value)) {
+      activeLibrary.value = ''
+    }
   } catch {
     // 非阻塞
   }
@@ -110,7 +123,7 @@ watch(total, count => {
   if (offset.value && offset.value >= count) offset.value = Math.max(0, totalPages.value - 1) * pageSize
 })
 watch(
-  [offset, search, favoriteOnly, activeTag, quickFilter, sortMode, randomSeed, () => props.revision],
+  [offset, search, favoriteOnly, activeTag, activeLibrary, quickFilter, sortMode, randomSeed, () => props.revision],
   async (_, __, cleanup) => {
     loading.value = true
     const controller = new AbortController()
@@ -124,6 +137,7 @@ watch(
           limit: pageSize,
           favorite: favoriteOnly.value,
           tag: activeTag.value,
+          library: activeLibrary.value,
           filter: quickFilter.value,
           sort: sortMode.value,
           seed: randomSeed.value
@@ -147,9 +161,9 @@ watch(
         <div class="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            @click="favoriteOnly = false; quickFilter = ''; activeTag = ''; offset = 0"
+            @click="favoriteOnly = false; quickFilter = ''; activeTag = ''; activeLibrary = ''; offset = 0"
             class="rx-btn px-3 py-1.5 text-xs"
-            :class="!favoriteOnly && !quickFilter && !activeTag ? 'rx-btn-primary' : ''"
+            :class="!favoriteOnly && !quickFilter && !activeTag && !activeLibrary ? 'rx-btn-primary' : ''"
           >
             全部
           </button>
@@ -199,6 +213,34 @@ watch(
           </div>
           <button type="submit" class="rx-btn rx-btn-primary px-3.5 py-1.5 text-xs shrink-0"><Search class="w-3.5 h-3.5" aria-hidden="true" />搜索</button>
         </form>
+      </div>
+
+      <!-- 一级子目录媒体库筛选栏 -->
+      <div v-if="tagMeta.libraries?.length" class="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--rx-border)]/70">
+        <span class="text-[11px] rx-ink-3 inline-flex items-center gap-1 mr-1"><Folder class="w-3 h-3" />媒体库:</span>
+        <button
+          type="button"
+          @click="activeLibrary = ''; offset = 0"
+          class="px-2.5 py-1 rounded-lg text-[11px] border transition-colors cursor-pointer"
+          :class="!activeLibrary
+            ? 'bg-[var(--rx-primary)] text-white border-[var(--rx-primary)]'
+            : 'bg-[var(--rx-surface-well)] rx-ink-2 border-[var(--rx-border)] hover:border-[var(--rx-primary-border)]'"
+        >
+          全部目录
+        </button>
+        <button
+          v-for="lib in tagMeta.libraries"
+          :key="lib.id"
+          type="button"
+          @click="toggleLibrary(lib.id)"
+          class="px-2.5 py-1 rounded-lg text-[11px] border transition-colors cursor-pointer inline-flex items-center gap-1"
+          :class="activeLibrary === lib.id
+            ? 'bg-[var(--rx-primary)] text-white border-[var(--rx-primary)]'
+            : 'bg-[var(--rx-surface-well)] rx-ink-2 border-[var(--rx-border)] hover:border-[var(--rx-primary-border)]'"
+        >
+          <span>{{ lib.name }}</span>
+          <span class="font-mono text-[10px] opacity-75">{{ lib.count }}</span>
+        </button>
       </div>
 
       <!-- 自定义个人标签栏 + 排序与批量整理 -->

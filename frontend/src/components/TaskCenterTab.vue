@@ -1,6 +1,6 @@
 <script setup>
 import { ref, onMounted } from 'vue'
-import { Database, Zap, RefreshCw, Sparkles } from 'lucide-vue-next'
+import { Clock, Database, Zap, RefreshCw, Save, Sparkles } from 'lucide-vue-next'
 import { adminApi, request } from '../api/admin'
 import { useToast } from '../composables/useToast'
 
@@ -40,6 +40,49 @@ const tasks = ref([])
 const loadingTasks = ref(false)
 const retrying = ref(null)
 const rescrapingAll = ref(false)
+const syncCfg = ref({ enabled: true, interval_minutes: 30, last_started_at: null })
+const savingSync = ref(false)
+const scanningAll = ref(false)
+
+async function loadSyncSettings() {
+  try {
+    syncCfg.value = await adminApi.getSyncSettings()
+  } catch {
+    // 非阻塞
+  }
+}
+
+async function saveSyncSettings() {
+  savingSync.value = true
+  try {
+    syncCfg.value = await adminApi.saveSyncSettings({
+      enabled: Boolean(syncCfg.value.enabled),
+      interval_minutes: Number(syncCfg.value.interval_minutes) || 30
+    })
+    toast.success(syncCfg.value.enabled
+      ? `已开启自动增量同步（每 ${syncCfg.value.interval_minutes} 分钟）`
+      : '已关闭自动增量同步')
+  } catch (error) {
+    toast.error(error.message)
+  } finally {
+    savingSync.value = false
+  }
+}
+
+async function scanAll() {
+  scanningAll.value = true
+  try {
+    const res = await adminApi.scanAllRoots()
+    emit('refresh')
+    await loadSyncSettings()
+    toast.success(res.started > 0 ? `已触发 ${res.started} 个目录增量同步` : '所有目录已在同步中')
+    setTimeout(loadTasks, 1000)
+  } catch (error) {
+    toast.error(error.message)
+  } finally {
+    scanningAll.value = false
+  }
+}
 
 async function loadTasks() {
   loadingTasks.value = true
@@ -94,10 +137,55 @@ async function rescrapeAll() {
   }
 }
 
-onMounted(loadTasks)
+onMounted(() => {
+  loadTasks()
+  loadSyncSettings()
+})
 </script>
 <template>
   <div class="space-y-6">
+    <section class="rx-card p-5 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="space-y-0.5">
+          <h2 class="text-sm font-bold rx-ink flex items-center gap-2">
+            <Clock class="w-4 h-4 rx-primary-text" aria-hidden="true" />自动增量同步
+          </h2>
+          <p class="text-[11px] rx-ink-3">
+            按一级子目录自动划分媒体库；文件在 115 网盘内跨目录移动或删除后，增量扫描会自动迁移或下架对应媒体库内容。
+            <template v-if="syncCfg.last_started_at">
+              · 最近同步：{{ new Date(syncCfg.last_started_at).toLocaleString() }}
+            </template>
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" class="rx-btn px-3 py-1.5 text-xs" @click="scanAll" :disabled="scanningAll">
+            <Zap class="w-3.5 h-3.5" />{{ scanningAll ? '同步中…' : '立即全部增量同步' }}
+          </button>
+          <button type="button" class="rx-btn rx-btn-primary px-3.5 py-1.5 text-xs" @click="saveSyncSettings" :disabled="savingSync">
+            <Save class="w-3.5 h-3.5" />{{ savingSync ? '保存中…' : '保存定时配置' }}
+          </button>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-4 text-xs rx-ink-2 pt-1">
+        <label class="inline-flex items-center gap-2 cursor-pointer">
+          <input v-model="syncCfg.enabled" type="checkbox" />
+          <span>启用后台自动增量同步</span>
+        </label>
+        <label class="inline-flex items-center gap-2">
+          <span>同步周期（分钟，5-1440）</span>
+          <select v-model.number="syncCfg.interval_minutes" :disabled="!syncCfg.enabled" class="rx-input px-2.5 py-1 text-xs">
+            <option :value="15">15 分钟</option>
+            <option :value="30">30 分钟</option>
+            <option :value="60">1 小时</option>
+            <option :value="120">2 小时</option>
+            <option :value="360">6 小时</option>
+            <option :value="720">12 小时</option>
+            <option :value="1440">24 小时</option>
+          </select>
+        </label>
+      </div>
+    </section>
+
     <section class="grid grid-cols-1 xl:grid-cols-2 gap-4">
       <div v-for="root in roots" :key="root.id" class="rx-card p-5 flex flex-col justify-between gap-4">
         <div class="space-y-3">

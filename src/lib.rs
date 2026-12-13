@@ -64,6 +64,7 @@ struct Service {
     active_sessions: moka::future::Cache<String, auth::ActiveSession>,
     subtitle_candidates: moka::future::Cache<String, subtitles::OnlineSubtitleCandidate>,
     scrape_notify: tokio::sync::Notify,
+    sync_notify: tokio::sync::Notify,
     ws_events: tokio::sync::broadcast::Sender<auth::WsServerEvent>,
     image_client_cache_enabled: std::sync::atomic::AtomicBool,
 }
@@ -354,12 +355,14 @@ pub async fn serve() -> anyhow::Result<()> {
             .time_to_live(std::time::Duration::from_secs(1800))
             .build(),
         scrape_notify: tokio::sync::Notify::new(),
+        sync_notify: tokio::sync::Notify::new(),
         ws_events: ws_tx,
         image_client_cache_enabled: std::sync::atomic::AtomicBool::new(
             initial_net_cfg.image_client_cache_enabled,
         ),
     });
     scraper::spawn_worker(app.clone());
+    scanner::spawn_auto_sync(app.clone());
     auth::spawn_cleanup(app.clone());
     let router = build_router(app);
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
@@ -522,6 +525,7 @@ mod tests {
             active_sessions: moka::future::Cache::builder().max_capacity(16).build(),
             subtitle_candidates: moka::future::Cache::builder().max_capacity(16).build(),
             scrape_notify: tokio::sync::Notify::new(),
+            sync_notify: tokio::sync::Notify::new(),
             ws_events: ws_tx,
             image_client_cache_enabled: std::sync::atomic::AtomicBool::new(true),
         })
