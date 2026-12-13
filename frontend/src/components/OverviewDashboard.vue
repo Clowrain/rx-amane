@@ -10,7 +10,7 @@ const hoveredId = ref(null)
 const stats = computed(() => [
   { name: '在库影视', value: props.total, icon: Film, tab: 'poster', hint: '浏览媒体库海报墙' },
   { name: '同步目录', value: props.roots.length, icon: Database, tab: 'tasks', hint: '查看小雅目录' },
-  { name: '正在扫描', value: props.roots.filter(r => r.run?.status === 'running').length, icon: ListTodo, tab: 'tasks', hint: '查看任务进度' }
+  { name: '正在同步', value: props.roots.filter(r => r.run?.status === 'running').length, icon: ListTodo, tab: 'tasks', hint: '查看任务进度' }
 ])
 </script>
 <template>
@@ -106,7 +106,7 @@ const stats = computed(() => [
               {{ item.Name }}
             </div>
             <div class="text-[10px] rx-ink-3 truncate tabular-nums">
-              电影 · {{ item.MediaSourceCount }} 个版本
+              {{ item.ContentType === 'unidentified' ? '本地视频' : item.Number }} · {{ item.MediaSourceCount }} 个版本
             </div>
           </div>
         </button>

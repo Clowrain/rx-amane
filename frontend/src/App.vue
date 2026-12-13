@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
-import { LayoutDashboard, Film, ListTodo, Settings, Menu, Search, RefreshCw, LogOut } from 'lucide-vue-next'
+import { LayoutDashboard, Film, ListTodo, Settings, Activity, Users, Menu, Search, RefreshCw, LogOut } from 'lucide-vue-next'
 import { adminApi, request, getAdminToken, clearAdminToken, setUnauthorizedHandler } from './api/admin'
 import { useToast } from './composables/useToast'
 import LoginView from './components/LoginView.vue'
@@ -9,8 +9,11 @@ import MobileBottomNav from './components/layout/MobileBottomNav.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
 import BuildVersionBadge from './components/layout/BuildVersionBadge.vue'
 import ToastContainer from './components/layout/ToastContainer.vue'
+import ConfirmModal from './components/layout/ConfirmModal.vue'
 import OverviewDashboard from './components/OverviewDashboard.vue'
 import PosterWallTab from './components/PosterWallTab.vue'
+import ActiveSessionsTab from './components/ActiveSessionsTab.vue'
+import UsersAndDevicesTab from './components/UsersAndDevicesTab.vue'
 import TaskCenterTab from './components/TaskCenterTab.vue'
 import SettingsTab from './components/SettingsTab.vue'
 import MediaDetailDrawer from './components/MediaDetailDrawer.vue'
@@ -29,17 +32,38 @@ const roots = ref([])
 const recent = ref([])
 const resumable = ref([])
 const total = ref(0)
+const activeSessionCount = ref(0)
 const revision = ref(0)
 let timer
 
+const runningScanCount = computed(() => roots.value.filter(r => r.run?.status === 'running').length)
+
 const navGroups = computed(() => [
   { title: '媒体库', items: [
-    { key: 'overview', label: '数据总览', icon: LayoutDashboard, subtitle: '查看媒体库规模、同步进度和近期入库作品' },
-    { key: 'poster', label: '海报墙', icon: Film, badge: total.value, title: '媒体库海报墙', subtitle: '浏览作品、选择版本与分段，继续播放' }
+    { key: 'overview', label: '数据总览', icon: LayoutDashboard, subtitle: '查看媒体库规模、同步进度、继续观看与近期入库' },
+    { key: 'poster', label: '海报墙', icon: Film, badge: total.value, title: '媒体库海报墙', subtitle: '浏览封面与个人标签，选源播放或批量整理作品' }
   ] },
-  { title: '入库与识别', items: [
-    { key: 'tasks', label: '任务中心', icon: ListTodo, subtitle: '同步小雅目录，查看扫描与刮削队列' },
-    { key: 'settings', label: '网络与刮削', icon: Settings, subtitle: '配置分站代理、域名、Cookie 与字段偏好' }
+  { title: '同步与刮削', items: [
+    {
+      key: 'tasks',
+      label: '任务中心',
+      icon: ListTodo,
+      badge: runningScanCount.value || undefined,
+      badgeActive: runningScanCount.value > 0,
+      subtitle: '触发小雅目录同步，查看并重试后台刮削任务'
+    },
+    { key: 'settings', label: '网络与刮削', icon: Settings, subtitle: '配置分站代理、自定义域名、Cookie 与刮削偏好' }
+  ] },
+  { title: '播放与安全', items: [
+    {
+      key: 'sessions',
+      label: '实时会话',
+      icon: Activity,
+      badge: activeSessionCount.value || undefined,
+      badgeActive: activeSessionCount.value > 0,
+      subtitle: '监控当前活跃播放会话、播放进度与下一段预热状态'
+    },
+    { key: 'users', label: '用户与设备', icon: Users, subtitle: '管理用户账号与权限，管理客户端已登录设备令牌' }
   ] }
 ])
 const currentTabMeta = computed(() => navGroups.value.flatMap(g => g.items).find(i => i.key === activeTab.value))
@@ -63,6 +87,7 @@ function reset() {
   resumable.value = []
   resumeSourceId.value = null
   total.value = 0
+  activeSessionCount.value = 0
   activeTab.value = 'overview'
 }
 
@@ -71,15 +96,17 @@ async function fetchOverview() {
   const user = currentUser.value
   refreshingOverview.value = true
   try {
-    const [directories, media, resume] = await Promise.all([
+    const [directories, media, resume, sessionsRes] = await Promise.all([
       request('/api/admin/roots'), adminApi.listMedia({ limit: 8 }),
-      request('/Users/' + user.Id + '/Items/Resume?Limit=8')
+      request('/Users/' + user.Id + '/Items/Resume?Limit=8'),
+      adminApi.listActiveSessions().catch(() => ({ active_sessions: [] }))
     ])
     if (user !== currentUser.value) return
     roots.value = directories
     recent.value = media.items
     resumable.value = resume.Items
     total.value = media.total
+    activeSessionCount.value = (sessionsRes?.active_sessions || []).length
     revision.value++
     if (directories.some(r => r.run?.status === 'running')) timer = setTimeout(fetchOverview, 1500)
   } catch (error) {
@@ -109,6 +136,12 @@ async function refreshProgress(saved) {
 }
 
 function handleLoggedIn(user) {
+  if (user?.Policy && !user.Policy.IsAdministrator) {
+    clearAdminToken()
+    currentUser.value = null
+    authNotice.value = '无权访问：仅系统管理员权限角色可登录管理后台'
+    return
+  }
   currentUser.value = user
   authNotice.value = ''
   fetchOverview()
@@ -127,6 +160,12 @@ async function verifySession() {
     if (!res?.user) {
       clearAdminToken()
       currentUser.value = null
+      return
+    }
+    if (!res.user.is_administrator) {
+      clearAdminToken()
+      currentUser.value = null
+      authNotice.value = '无权访问：仅系统管理员权限角色可登录管理后台'
       return
     }
     handleLoggedIn({
@@ -300,7 +339,9 @@ onUnmounted(() => {
         <OverviewDashboard v-if="activeTab === 'overview'" :roots="roots"
           :recent-media="recent" :resumable="resumable" :total="total" :loading="refreshingOverview"
           @navigate="switchTab" @open-detail="openDetail" />
+        <ActiveSessionsTab v-else-if="activeTab === 'sessions'" @open-detail="openDetail" />
         <TaskCenterTab v-else-if="activeTab === 'tasks'" :roots="roots" @refresh="fetchOverview" />
+        <UsersAndDevicesTab v-else-if="activeTab === 'users'" @revoked-self="reset(); authNotice = '当前设备会话已注销，请重新登录'" />
         <SettingsTab v-else-if="activeTab === 'settings'" />
         <PosterWallTab v-else :revision="revision"
           @navigate="switchTab" @refresh="fetchOverview" @open-detail="openDetail" />
@@ -328,6 +369,7 @@ onUnmounted(() => {
     />
     <MediaDetailDrawer v-if="drawerMediaId" :media-id="drawerMediaId" :resume-source-id="resumeSourceId"
       @progress="refreshProgress" @close="drawerMediaId = null; fetchOverview()" />
+    <ConfirmModal />
     <ToastContainer />
   </div>
 </template>

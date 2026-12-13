@@ -67,7 +67,7 @@ export async function request(url, body, options = {}) {
   const response = await fetch(url, {
     ...options,
     headers,
-    method: body !== undefined ? 'POST' : 'GET',
+    method: options.method || (body !== undefined ? 'POST' : 'GET'),
     body: body !== undefined ? JSON.stringify(body) : undefined
   })
   if (response.status === 401 || response.status === 403) {
@@ -133,5 +133,13 @@ export const adminApi = {
   bindSubtitle: (fileId, candidateId) => request(`/api/admin/files/${fileId}/subtitles/bind`, { candidate_id: candidateId }),
   getScrapingSettings: () => request('/api/admin/settings/scraping'),
   saveScrapingSettings: (cfg) => request('/api/admin/settings/scraping', cfg),
-  testScrapingSettings: (site) => request('/api/admin/settings/scraping/test', site ? { site } : {})
+  testScrapingSettings: (site) => request('/api/admin/settings/scraping/test', site ? { site } : {}),
+  listActiveSessions: () => request('/api/admin/sessions'),
+  listUsersAndSessions: () => request('/api/admin/users'),
+  saveUser: (payload) => request('/api/admin/users', payload),
+  deleteUser: (userId) => request(`/api/admin/users/${encodeURIComponent(userId)}`, undefined, { method: 'DELETE' }),
+  changePassword: (payload) => request('/api/admin/auth/password', payload),
+  revokeToken: (tokenId) => request(`/api/admin/tokens/${encodeURIComponent(tokenId)}`, undefined, { method: 'DELETE' }),
+  revokeDevice: (deviceId) => request('/api/admin/sessions/revoke', { device_id: deviceId }),
+  revokeOtherSessions: () => request('/api/admin/sessions/revoke-others', {})
 }

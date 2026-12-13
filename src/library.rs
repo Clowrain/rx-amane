@@ -138,7 +138,12 @@ pub fn source_id(value: &str) -> Result<i64> {
         .map_err(|_| BAD)
 }
 
-pub async fn resolve_source(app: &App, item: &str, source: Option<&str>) -> Result<Source> {
+pub async fn resolve_source(
+    app: &App,
+    user_id: i64,
+    item: &str,
+    source: Option<&str>,
+) -> Result<Source> {
     let (work, file) = if let Some(id) = item.strip_prefix("work_") {
         (
             Some(id.parse::<i64>().map_err(|_| BAD)?),
@@ -152,35 +157,64 @@ pub async fn resolve_source(app: &App, item: &str, source: Option<&str>) -> Resu
         (None, Some(id))
     };
     sqlx::query_as(
-        "SELECT * FROM source_details WHERE ($1::bigint IS NULL OR work_id=$1)
-        AND (CASE WHEN $2::bigint IS NULL THEN part_no=1 ELSE id=$2 END)
-        ORDER BY priority DESC,version_id LIMIT 1",
+        "SELECT f.*,
+                coalesce(h.position_ticks, 0) AS position_ticks,
+                h.runtime_ticks,
+                coalesce(h.is_played, false) AS is_played,
+                h.last_played_at
+         FROM source_files f
+         LEFT JOIN play_histories h
+           ON h.version_id = f.version_id AND h.part_no = f.part_no AND h.user_id = $3
+         WHERE ($1::bigint IS NULL OR f.work_id = $1)
+           AND (CASE WHEN $2::bigint IS NULL THEN f.part_no = 1 ELSE f.id = $2 END)
+         ORDER BY f.priority DESC, f.version_id LIMIT 1",
     )
     .bind(work)
     .bind(file)
+    .bind(user_id)
     .fetch_optional(&app.db)
     .await?
     .ok_or(MISSING)
 }
 
-pub async fn by_path(app: &App, path: &str) -> Result<Source> {
+pub async fn by_path(app: &App, user_id: i64, path: &str) -> Result<Source> {
     if !valid_path(path) {
         return Err(BAD);
     }
-    sqlx::query_as("SELECT * FROM source_details WHERE path_hash=$1 AND logical_path=$2")
-        .bind(path_hash(path))
-        .bind(path)
-        .fetch_optional(&app.db)
-        .await?
-        .ok_or(MISSING)
+    sqlx::query_as(
+        "SELECT f.*,
+                coalesce(h.position_ticks, 0) AS position_ticks,
+                h.runtime_ticks,
+                coalesce(h.is_played, false) AS is_played,
+                h.last_played_at
+         FROM source_files f
+         LEFT JOIN play_histories h
+           ON h.version_id = f.version_id AND h.part_no = f.part_no AND h.user_id = $3
+         WHERE f.path_hash = $1 AND f.logical_path = $2",
+    )
+    .bind(path_hash(path))
+    .bind(path)
+    .bind(user_id)
+    .fetch_optional(&app.db)
+    .await?
+    .ok_or(MISSING)
 }
 
-pub async fn sources(app: &App, ids: &[i64]) -> Result<Vec<Source>> {
+pub async fn sources(app: &App, user_id: i64, ids: &[i64]) -> Result<Vec<Source>> {
     Ok(sqlx::query_as(
-        "SELECT * FROM source_details WHERE work_id=ANY($1)
-        ORDER BY array_position($1,work_id),priority DESC,version_id,part_no",
+        "SELECT f.*,
+                coalesce(h.position_ticks, 0) AS position_ticks,
+                h.runtime_ticks,
+                coalesce(h.is_played, false) AS is_played,
+                h.last_played_at
+         FROM source_files f
+         LEFT JOIN play_histories h
+           ON h.version_id = f.version_id AND h.part_no = f.part_no AND h.user_id = $2
+         WHERE f.work_id = ANY($1)
+         ORDER BY array_position($1, f.work_id), f.priority DESC, f.version_id, f.part_no",
     )
     .bind(ids)
+    .bind(user_id)
     .fetch_all(&app.db)
     .await?)
 }
@@ -394,9 +428,12 @@ async fn list(app: &App, owner: &Owner, force_resume: bool) -> Result<Value> {
         "WITH visible AS (
             SELECT w.id,w.updated_at,h.last_played_at FROM media_works w
             LEFT JOIN LATERAL (
-                SELECT position_ticks,is_played,last_played_at FROM source_details
-                WHERE work_id=w.id AND $1 AND last_played_at IS NOT NULL
-                ORDER BY last_played_at DESC LIMIT 1
+                SELECT ph.position_ticks,ph.is_played,ph.last_played_at
+                FROM source_files sd
+                LEFT JOIN play_histories ph
+                  ON ph.version_id=sd.version_id AND ph.part_no=sd.part_no AND ph.user_id=$8
+                WHERE sd.work_id=w.id AND $1 AND ph.last_played_at IS NOT NULL
+                ORDER BY ph.last_played_at DESC LIMIT 1
             ) h ON true
             WHERE w.publication_state='published'
               AND (NOT $6 OR w.is_favorite)
@@ -413,7 +450,11 @@ async fn list(app: &App, owner: &Owner, force_resume: bool) -> Result<Value> {
                     AND EXISTS (SELECT 1 FROM playable_files p WHERE p.version_id=v.id AND p.part_no=1)
                     AND NOT EXISTS (
                         SELECT 1 FROM generate_series(1, greatest(coalesce(v.expected_parts,1), coalesce((SELECT max(part_no) FROM media_files mf WHERE mf.version_id=v.id),1))) gs(part_no)
-                        WHERE NOT EXISTS (SELECT 1 FROM source_details sd WHERE sd.version_id=v.id AND sd.part_no=gs.part_no AND sd.is_played)
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM source_files sd
+                            JOIN play_histories ph ON ph.version_id=sd.version_id AND ph.part_no=sd.part_no AND ph.user_id=$8
+                            WHERE sd.version_id=v.id AND sd.part_no=gs.part_no AND ph.is_played
+                        )
                     )
               ) = $5))
               AND (
@@ -437,9 +478,10 @@ async fn list(app: &App, owner: &Owner, force_resume: bool) -> Result<Value> {
     .bind(played_filter)
     .bind(favorite_only)
     .bind(tag_filter)
+    .bind(owner.id)
     .fetch_one(&app.db)
     .await?;
-    let files = sources(app, &page).await?;
+    let files = sources(app, owner.id, &page).await?;
     let metas = load_work_meta(app, &page).await?;
     let items: Vec<_> = files
         .chunk_by(|a, b| a.work_id == b.work_id)
@@ -497,8 +539,8 @@ async fn detail(State(app): State<App>, Extension(owner): Extension<Owner>) -> R
     if item == "movies" {
         return Ok(Json(folder(&app)));
     }
-    let selected = resolve_source(&app, item, owner.query.get("MediaSourceId")).await?;
-    let files = sources(&app, &[selected.work_id]).await?;
+    let selected = resolve_source(&app, owner.id, item, owner.query.get("MediaSourceId")).await?;
+    let files = sources(&app, owner.id, &[selected.work_id]).await?;
     if files.is_empty() {
         return Err(MISSING);
     }
@@ -527,11 +569,12 @@ async fn additional(
 ) -> Result<Json<Value>> {
     let f = resolve_source(
         &app,
+        owner.id,
         owner.query.get("ItemId").ok_or(BAD)?,
         owner.query.get("MediaSourceId"),
     )
     .await?;
-    let parts: Vec<_> = sources(&app, &[f.work_id])
+    let parts: Vec<_> = sources(&app, owner.id, &[f.work_id])
         .await?
         .iter()
         .filter(|s| s.version_id == f.version_id && s.part_no > 1)

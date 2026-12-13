@@ -39,7 +39,7 @@ async fn stream(
     Path(params): Path<HashMap<String, String>>,
     method: Method,
 ) -> crate::Result<Response> {
-    let file = resolve_source(&app, &params["item"], Some(&params["source"])).await?;
+    let file = resolve_source(&app, owner.id, &params["item"], Some(&params["source"])).await?;
     let index = params["index"].parse::<i32>().map_err(|_| BAD)?;
     let sub = file
         .subtitles

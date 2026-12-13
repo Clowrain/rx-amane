@@ -199,12 +199,12 @@ onBeforeUnmount(() => {
           :aria-label="m.label"
           :title="m.label"
           @click="setThemeMode(m.key)"
-          class="rx-tab inline-flex items-center justify-center w-7 h-7 p-0 rounded-full"
-          :class="{ 'rx-tab-active': themeMode === m.key }"
+          class="rx-tab inline-flex items-center justify-center w-7 h-7 p-0 rounded-full shrink-0"
+          :class="themeMode === m.key ? 'rx-tab-active' : 'text-[var(--rx-ink-2)]'"
         >
-          <Monitor v-if="m.key === 'system'" class="w-3.5 h-3.5" aria-hidden="true" />
-          <Moon v-else-if="m.key === 'dark'" class="w-3.5 h-3.5" aria-hidden="true" />
-          <Sun v-else class="w-3.5 h-3.5" aria-hidden="true" />
+          <Monitor v-if="m.key === 'system'" class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <Moon v-else-if="m.key === 'dark'" class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <Sun v-else class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
         </button>
       </div>
     </div>

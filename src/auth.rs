@@ -28,16 +28,26 @@ pub async fn initialize(
     owner: &str,
     revision: &str,
 ) -> anyhow::Result<String> {
-    if let Some((server, name, source)) = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT server_id,username,source_revision FROM users",
-    )
-    .fetch_optional(&mut **tx)
-    .await?
+    if let Some((id, server, name, source, is_admin)) =
+        sqlx::query_as::<_, (i64, String, String, String, bool)>(
+            "SELECT id, server_id, username, source_revision, is_admin
+             FROM users
+             ORDER BY id ASC
+             LIMIT 1",
+        )
+        .fetch_optional(&mut **tx)
+        .await?
     {
         anyhow::ensure!(
             name == owner && source == revision,
             "所有者或小雅挂载已变更，禁止复用旧库"
         );
+        if !is_admin {
+            sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+        }
         return Ok(server);
     }
     let salt = Uuid::new_v4();
@@ -50,9 +60,17 @@ pub async fn initialize(
         &mut hash,
     );
     let server = Uuid::new_v4().simple().to_string();
-    sqlx::query("INSERT INTO users(username,password_hash,salt,server_id,source_revision) VALUES($1,$2,$3,$4,$5)")
-        .bind(owner).bind(hash.as_slice()).bind(salt.as_bytes().as_slice()).bind(&server).bind(revision)
-        .execute(&mut **tx).await?;
+    sqlx::query(
+        "INSERT INTO users(username,password_hash,salt,server_id,source_revision,is_admin)
+         VALUES($1,$2,$3,$4,$5,true)",
+    )
+    .bind(owner)
+    .bind(hash.as_slice())
+    .bind(salt.as_bytes().as_slice())
+    .bind(&server)
+    .bind(revision)
+    .execute(&mut **tx)
+    .await?;
     Ok(server)
 }
 
@@ -60,6 +78,7 @@ pub async fn initialize(
 pub struct CachedToken {
     pub user_id: i64,
     pub username: String,
+    pub is_admin: bool,
     pub device_id: String,
     pub device_name: String,
     pub client_name: String,
@@ -69,10 +88,27 @@ pub struct CachedToken {
 pub struct ActiveSession {
     pub last_activity: DateTime<Utc>,
     pub now_playing_item_id: Option<String>,
+    pub now_playing_work_id: Option<i64>,
     pub now_playing_name: Option<String>,
     pub now_playing_runtime_ticks: Option<i64>,
     pub position_ticks: i64,
     pub is_paused: bool,
+    pub next_part_prewarmed: bool,
+}
+
+impl ActiveSession {
+    fn idle(now: DateTime<Utc>) -> Self {
+        Self {
+            last_activity: now,
+            now_playing_item_id: None,
+            now_playing_work_id: None,
+            now_playing_name: None,
+            now_playing_runtime_ticks: None,
+            position_ticks: 0,
+            is_paused: false,
+            next_part_prewarmed: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -83,6 +119,7 @@ pub struct Owner {
     pub ua: String,
     pub query: EmbyQuery,
     pub name: String,
+    pub is_admin: bool,
     pub device: String,
     pub device_name: String,
     pub client_name: String,
@@ -254,49 +291,75 @@ async fn invalidate_token_caches(app: &App, digests: &[Vec<u8>]) {
     }
 }
 
-pub(crate) async fn update_session_playback(
-    app: &App,
-    owner: &Owner,
+#[allow(clippy::too_many_arguments)]
+fn next_session_state(
+    existing: Option<ActiveSession>,
+    now: DateTime<Utc>,
     item_id: Option<&str>,
+    work_id: Option<i64>,
     item_name: Option<&str>,
     runtime_ticks: Option<i64>,
     position_ticks: i64,
     is_paused: bool,
     stopped: bool,
+    next_prewarmed: bool,
+) -> ActiveSession {
+    if stopped {
+        return ActiveSession::idle(now);
+    }
+    let mut s = existing.unwrap_or_else(|| ActiveSession::idle(now));
+    let switching_item = item_id.is_some_and(|id| s.now_playing_item_id.as_deref() != Some(id));
+    if switching_item {
+        s.next_part_prewarmed = false;
+        s.now_playing_runtime_ticks = None;
+    }
+    s.last_activity = now;
+    if let Some(id) = item_id {
+        s.now_playing_item_id = Some(id.to_owned());
+    }
+    if work_id.is_some() {
+        s.now_playing_work_id = work_id;
+    }
+    if let Some(name) = item_name {
+        s.now_playing_name = Some(name.to_owned());
+    }
+    if runtime_ticks.is_some() {
+        s.now_playing_runtime_ticks = runtime_ticks;
+    }
+    s.position_ticks = position_ticks;
+    s.is_paused = is_paused;
+    if next_prewarmed {
+        s.next_part_prewarmed = true;
+    }
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_session_playback(
+    app: &App,
+    owner: &Owner,
+    item_id: Option<&str>,
+    work_id: Option<i64>,
+    item_name: Option<&str>,
+    runtime_ticks: Option<i64>,
+    position_ticks: i64,
+    is_paused: bool,
+    stopped: bool,
+    next_prewarmed: bool,
 ) {
     let existing = app.active_sessions.get(&owner.token_digest).await;
-    let next = if let Some(mut s) = existing {
-        s.last_activity = Utc::now();
-        if stopped {
-            s.now_playing_item_id = None;
-            s.now_playing_name = None;
-            s.now_playing_runtime_ticks = None;
-            s.position_ticks = 0;
-            s.is_paused = false;
-        } else {
-            if let Some(id) = item_id {
-                s.now_playing_item_id = Some(id.to_owned());
-            }
-            if let Some(name) = item_name {
-                s.now_playing_name = Some(name.to_owned());
-            }
-            if runtime_ticks.is_some() {
-                s.now_playing_runtime_ticks = runtime_ticks;
-            }
-            s.position_ticks = position_ticks;
-            s.is_paused = is_paused;
-        }
-        s
-    } else {
-        ActiveSession {
-            last_activity: Utc::now(),
-            now_playing_item_id: if stopped { None } else { item_id.map(str::to_owned) },
-            now_playing_name: if stopped { None } else { item_name.map(str::to_owned) },
-            now_playing_runtime_ticks: if stopped { None } else { runtime_ticks },
-            position_ticks: if stopped { 0 } else { position_ticks },
-            is_paused: !stopped && is_paused,
-        }
-    };
+    let next = next_session_state(
+        existing,
+        Utc::now(),
+        item_id,
+        work_id,
+        item_name,
+        runtime_ticks,
+        position_ticks,
+        is_paused,
+        stopped,
+        next_prewarmed,
+    );
     app.active_sessions
         .insert(owner.token_digest.clone(), next)
         .await;
@@ -348,8 +411,8 @@ pub async fn authorize(
     let cached = app
         .token_cache
         .try_get_with(digest_key.clone(), async {
-            let row: Option<(i64, String, String, String, String)> = sqlx::query_as(
-                "SELECT u.id, u.username, t.device, t.device_name, t.client_name
+            let row: Option<(i64, String, bool, String, String, String)> = sqlx::query_as(
+                "SELECT u.id, u.username, u.is_admin, t.device, t.device_name, t.client_name
                  FROM access_tokens t
                  JOIN users u ON u.id = t.user_id
                  WHERE t.digest = $1 AND t.revoked_at IS NULL",
@@ -357,12 +420,14 @@ pub async fn authorize(
             .bind(&digest_raw)
             .fetch_optional(&app.db)
             .await?;
-            let Some((user_id, username, device_id, device_name, client_name)) = row else {
+            let Some((user_id, username, is_admin, device_id, device_name, client_name)) = row
+            else {
                 return Err(sqlx::Error::RowNotFound);
             };
             Ok::<_, sqlx::Error>(CachedToken {
                 user_id,
                 username,
+                is_admin,
                 device_id,
                 device_name,
                 client_name,
@@ -435,6 +500,7 @@ pub async fn authorize(
                                 | "positionticks"
                                 | "runtimeticks"
                                 | "isplayback"
+                                | "ispaused"
                         )
                     {
                         continue;
@@ -493,23 +559,14 @@ pub async fn authorize(
             .await;
     } else {
         app.active_sessions
-            .insert(
-                digest_key.clone(),
-                ActiveSession {
-                    last_activity: Utc::now(),
-                    now_playing_item_id: None,
-                    now_playing_name: None,
-                    now_playing_runtime_ticks: None,
-                    position_ticks: 0,
-                    is_paused: false,
-                },
-            )
+            .insert(digest_key.clone(), ActiveSession::idle(Utc::now()))
             .await;
     }
 
     req.extensions_mut().insert(Owner {
         id: cached.user_id,
         name: cached.username,
+        is_admin: cached.is_admin,
         device,
         device_name,
         client_name,
@@ -518,6 +575,21 @@ pub async fn authorize(
         token_digest: digest_key,
         query,
     });
+    Ok(next.run(req).await)
+}
+
+pub async fn require_admin(
+    Extension(owner): Extension<Owner>,
+    req: Request,
+    next: Next,
+) -> std::result::Result<Response, Response> {
+    if !owner.is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "无权访问：仅系统管理员权限角色可执行管理操作",
+        )
+            .into_response());
+    }
     Ok(next.run(req).await)
 }
 
@@ -611,15 +683,15 @@ pub struct Credentials {
     password: String,
 }
 
-fn user(id: i64, name: &str, app: &App) -> Value {
+fn user(id: i64, name: &str, is_admin: bool, has_password: bool, app: &App) -> Value {
     json!({
         "Id": id.to_string(),
         "Name": name,
         "ServerId": app.server_id,
-        "HasPassword": true,
-        "HasConfiguredPassword": true,
+        "HasPassword": has_password,
+        "HasConfiguredPassword": has_password,
         "EnableAutoLogin": false,
-        "Policy": {"IsAdministrator": true, "EnableMediaPlayback": true}
+        "Policy": {"IsAdministrator": is_admin, "EnableMediaPlayback": true}
     })
 }
 
@@ -721,36 +793,45 @@ pub async fn login(
         ));
     }
 
-    let user_row: Option<(i64, Vec<u8>, Vec<u8>)> =
-        sqlx::query_as("SELECT id,salt,password_hash FROM users WHERE username=$1")
-            .bind(username)
-            .fetch_optional(&app.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let user_row: Option<(i64, String, Vec<u8>, Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT id, username, salt, password_hash, is_admin
+         FROM users
+         WHERE lower(username) = lower($1)",
+    )
+    .bind(username)
+    .fetch_optional(&app.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let Some((id, salt, hash)) = user_row else {
+    let Some((id, canonical_username, salt, hash, is_admin)) = user_row else {
         app.record_failed_login(username, &ip).await;
         return Err((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string()));
     };
 
+    let has_password = !hash.is_empty();
     let password = input.password;
-    let verified = tokio::task::spawn_blocking(move || {
-        pbkdf2::verify(
-            pbkdf2::PBKDF2_HMAC_SHA256,
-            ITERATIONS,
-            &salt,
-            password.as_bytes(),
-            &hash,
-        )
-        .is_ok()
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let verified = if !has_password {
+        password.is_empty()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            pbkdf2::verify(
+                pbkdf2::PBKDF2_HMAC_SHA256,
+                ITERATIONS,
+                &salt,
+                password.as_bytes(),
+                &hash,
+            )
+            .is_ok()
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
     if !verified {
         app.record_failed_login(username, &ip).await;
         return Err((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string()));
     }
     app.clear_failed_login(username).await;
+    app.clear_failed_login(&canonical_username).await;
 
     let token = Uuid::new_v4().simple().to_string();
     let digest_raw = token_digest_bytes(&token);
@@ -791,23 +872,16 @@ pub async fn login(
 
     invalidate_token_caches(&app, &rotated).await;
 
-    let session = ActiveSession {
-        last_activity: Utc::now(),
-        now_playing_item_id: None,
-        now_playing_name: None,
-        now_playing_runtime_ticks: None,
-        position_ticks: 0,
-        is_paused: false,
-    };
+    let session = ActiveSession::idle(Utc::now());
     app.active_sessions
         .insert(digest_key, session.clone())
         .await;
 
     Ok(Json(json!({
-        "User": user(id, username, &app),
+        "User": user(id, &canonical_username, is_admin, has_password, &app),
         "ServerId": app.server_id,
         "AccessToken": token,
-        "SessionInfo": session_json(id, username, &device_id, &device_name, &client_name, Some(&session), true)
+        "SessionInfo": session_json(id, &canonical_username, &device_id, &device_name, &client_name, Some(&session), true)
     })))
 }
 
@@ -850,8 +924,14 @@ pub async fn post_capabilities(
     StatusCode::NO_CONTENT
 }
 
-pub async fn me(State(app): State<App>, Extension(owner): Extension<Owner>) -> Json<Value> {
-    Json(user(owner.id, &owner.name, &app))
+pub async fn me(State(app): State<App>, Extension(owner): Extension<Owner>) -> crate::Result<Json<Value>> {
+    let has_password: bool =
+        sqlx::query_scalar("SELECT octet_length(password_hash) > 0 FROM users WHERE id = $1")
+            .bind(owner.id)
+            .fetch_optional(&app.db)
+            .await?
+            .unwrap_or(true);
+    Ok(Json(user(owner.id, &owner.name, owner.is_admin, has_password, &app)))
 }
 
 pub async fn admin_me(Extension(owner): Extension<Owner>) -> Json<Value> {
@@ -859,7 +939,7 @@ pub async fn admin_me(Extension(owner): Extension<Owner>) -> Json<Value> {
         "user": {
             "id": owner.id.to_string(),
             "username": owner.name,
-            "is_administrator": true
+            "is_administrator": owner.is_admin
         },
         "session": {
             "device_id": owner.device,
@@ -873,21 +953,25 @@ pub async fn sessions(
     State(app): State<App>,
     Extension(owner): Extension<Owner>,
 ) -> crate::Result<Json<Value>> {
-    let rows: Vec<(Vec<u8>, String, String, String, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT digest, device, device_name, client_name, last_used_at
-         FROM access_tokens
-         WHERE user_id = $1 AND revoked_at IS NULL AND last_used_at >= now() - interval '24 hours'
-         ORDER BY last_used_at DESC
+    let rows: Vec<(Vec<u8>, i64, String, String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT t.digest, t.user_id, u.username, t.device, t.device_name, t.client_name, t.last_used_at
+         FROM access_tokens t
+         JOIN users u ON u.id = t.user_id
+         WHERE ($1 OR t.user_id = $2)
+           AND t.revoked_at IS NULL
+           AND t.last_used_at >= now() - interval '24 hours'
+         ORDER BY t.last_used_at DESC
          LIMIT 50",
     )
+    .bind(owner.is_admin)
     .bind(owner.id)
     .fetch_all(&app.db)
     .await?;
 
     let mut out = Vec::new();
     let mut seen_devices = HashSet::new();
-    for (raw_digest, dev, dev_name, cli_name, last_used) in rows {
-        if !seen_devices.insert(dev.clone()) {
+    for (raw_digest, uid, uname, dev, dev_name, cli_name, last_used) in rows {
+        if !seen_devices.insert((uid, dev.clone())) {
             continue;
         }
         let hex = digest_hex(&raw_digest);
@@ -902,13 +986,13 @@ pub async fn sessions(
             dev_name
         };
         let effective_cli = if cli_name.is_empty() {
-            owner.client_name.clone()
+            "EmbyClient".to_string()
         } else {
             cli_name
         };
         let mut item = session_json(
-            owner.id,
-            &owner.name,
+            uid,
+            &uname,
             &dev,
             &effective_dev_name,
             &effective_cli,
@@ -966,6 +1050,8 @@ pub async fn delete_device(
 #[derive(Deserialize)]
 pub struct RevokeDeviceRequest {
     device_id: String,
+    #[serde(default)]
+    user_id: Option<String>,
 }
 
 pub async fn revoke_session_device(
@@ -973,8 +1059,658 @@ pub async fn revoke_session_device(
     Extension(owner): Extension<Owner>,
     Json(req): Json<RevokeDeviceRequest>,
 ) -> crate::Result<Json<Value>> {
-    let revoked = revoke_by_device_id(&app, owner.id, &req.device_id).await?;
+    let target_uid = match req.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => raw.parse::<i64>().map_err(|_| BAD)?,
+        None => owner.id,
+    };
+    let revoked = revoke_by_device_id(&app, target_uid, &req.device_id).await?;
     Ok(Json(json!({ "revoked": revoked })))
+}
+
+async fn collect_sessions_and_tokens(
+    app: &App,
+    owner: &Owner,
+) -> crate::Result<(Vec<Value>, Vec<Value>)> {
+    let rows: Vec<(Vec<u8>, i64, String, bool, String, String, String, DateTime<Utc>)> =
+        sqlx::query_as(
+            "SELECT t.digest, t.user_id, u.username, u.is_admin, t.device, t.device_name, t.client_name, t.last_used_at
+             FROM access_tokens t
+             JOIN users u ON u.id = t.user_id
+             WHERE t.revoked_at IS NULL
+             ORDER BY t.last_used_at DESC
+             LIMIT 100",
+        )
+        .fetch_all(&app.db)
+        .await?;
+
+    let now = Utc::now();
+    let mut active_sessions = Vec::new();
+    let mut tokens = Vec::new();
+
+    for (raw_digest, uid, uname, is_admin, dev, dev_name, cli_name, last_used) in rows {
+        let hex = digest_hex(&raw_digest);
+        let live = app.active_sessions.get(&hex).await;
+        let effective_dev_name = if dev_name.is_empty() {
+            dev.clone()
+        } else {
+            dev_name
+        };
+        let effective_cli = if cli_name.is_empty() {
+            "EmbyClient".to_string()
+        } else {
+            cli_name
+        };
+        let is_current = hex == owner.token_digest;
+        let mut is_playing = false;
+        let mut playing_title: Option<String> = None;
+
+        if let Some(ref s) = live {
+            if let Some(ref item_id) = s.now_playing_item_id {
+                let idle_sec = (now - s.last_activity).num_seconds().max(0);
+                if idle_sec < 15 * 60 {
+                    is_playing = true;
+                    playing_title = s.now_playing_name.clone();
+                    let duration_sec = s
+                        .now_playing_runtime_ticks
+                        .filter(|t| *t > 0)
+                        .map(|t| t / 10_000_000)
+                        .unwrap_or(0);
+                    active_sessions.push(json!({
+                        "session_id": hex,
+                        "user_id": uid.to_string(),
+                        "username": uname,
+                        "device_id": dev,
+                        "device_name": effective_dev_name,
+                        "client_name": effective_cli,
+                        "item_id": item_id,
+                        "work_id": s.now_playing_work_id.map(|w| format!("work_{w}")),
+                        "playing_title": s.now_playing_name.as_deref().unwrap_or("正在播放"),
+                        "position_sec": s.position_ticks / 10_000_000,
+                        "duration_sec": duration_sec,
+                        "is_paused": s.is_paused,
+                        "next_part_prewarmed": s.next_part_prewarmed,
+                        "idle_sec": idle_sec,
+                        "is_current": is_current
+                    }));
+                }
+            }
+        }
+
+        let preview = if hex.len() >= 12 {
+            format!("{}…{}", &hex[..8], &hex[hex.len() - 4..])
+        } else {
+            hex.clone()
+        };
+        tokens.push(json!({
+            "token_id": hex,
+            "token_preview": preview,
+            "user_id": uid.to_string(),
+            "username": uname,
+            "user_is_admin": is_admin,
+            "device_id": dev,
+            "device_name": effective_dev_name,
+            "client_name": effective_cli,
+            "last_used_at": live.as_ref().map(|s| s.last_activity).unwrap_or(last_used),
+            "is_current": is_current,
+            "is_playing": is_playing,
+            "playing_title": playing_title
+        }));
+    }
+
+    Ok((active_sessions, tokens))
+}
+
+pub async fn admin_sessions(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+) -> crate::Result<Json<Value>> {
+    let (active_sessions, tokens) = collect_sessions_and_tokens(&app, &owner).await?;
+    Ok(Json(json!({
+        "active_sessions": active_sessions,
+        "total_tokens": tokens.len(),
+        "server_id": app.server_id
+    })))
+}
+
+pub async fn admin_users_and_sessions(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+) -> crate::Result<Json<Value>> {
+    let (active_sessions, tokens) = collect_sessions_and_tokens(&app, &owner).await?;
+    let rows: Vec<(i64, String, bool, bool, String, DateTime<Utc>, i64, i64)> = sqlx::query_as(
+        "SELECT u.id, u.username, u.is_admin,
+                (octet_length(u.password_hash) > 0) AS has_password,
+                u.server_id, u.created_at,
+                (SELECT count(*) FROM play_histories ph WHERE ph.user_id = u.id) AS history_count,
+                (SELECT count(*) FROM access_tokens at WHERE at.user_id = u.id AND at.revoked_at IS NULL) AS active_device_count
+         FROM users u
+         ORDER BY u.is_admin DESC, u.id ASC",
+    )
+    .fetch_all(&app.db)
+    .await?;
+
+    let primary_id: Option<i64> = sqlx::query_scalar("SELECT id FROM users ORDER BY id ASC LIMIT 1")
+        .fetch_optional(&app.db)
+        .await?;
+
+    let users: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, username, is_admin, has_password, server_id, created_at, history_count, active_device_count)| {
+            json!({
+                "id": id.to_string(),
+                "username": username,
+                "is_admin": is_admin,
+                "has_password": has_password,
+                "is_primary": primary_id == Some(id),
+                "is_self": id == owner.id,
+                "server_id": server_id,
+                "created_at": created_at,
+                "history_count": history_count,
+                "active_device_count": active_device_count
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "users": users,
+        "tokens": tokens,
+        "active_sessions": active_sessions
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SaveUserRequest {
+    #[serde(default)]
+    id: Option<String>,
+    username: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    is_admin: bool,
+    #[serde(default)]
+    passwordless: bool,
+}
+
+fn can_delete_admin(is_target_admin: bool, admin_count: usize) -> bool {
+    !is_target_admin || admin_count > 1
+}
+
+async fn derive_password_pair(
+    password: String,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), (StatusCode, String)> {
+    let salt = Uuid::new_v4();
+    let hash = tokio::task::spawn_blocking(move || {
+        let mut out = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            ITERATIONS,
+            salt.as_bytes(),
+            password.as_bytes(),
+            &mut out,
+        );
+        out
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((salt.as_bytes().to_vec(), hash.to_vec()))
+}
+
+pub async fn save_user(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+    Json(req): Json<SaveUserRequest>,
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    let uname = req.username.trim();
+    if uname.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "用户名不能为空".to_string()));
+    }
+    if req.password.as_deref() == Some("") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "密码不能为空（保持原密码请留空或使用免密选项）".to_string(),
+        ));
+    }
+    let clean_password = req.password.filter(|p| !p.is_empty());
+    if let Some(ref pw) = clean_password {
+        if pw.len() < 4 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "登录密码长度至少为 4 个字符".to_string(),
+            ));
+        }
+    }
+
+    let target_id: Option<i64> = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            raw.parse::<i64>()
+                .map_err(|_| (StatusCode::BAD_REQUEST, "无效的用户 ID".to_string()))?,
+        ),
+        None => None,
+    };
+
+    if target_id.is_none() && req.is_admin && (req.passwordless || clean_password.is_none()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "管理员账号必须设置非空密码".to_string(),
+        ));
+    }
+    if req.is_admin && req.passwordless {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "管理员账号不允许设为免密登录".to_string(),
+        ));
+    }
+
+    let derived = match clean_password {
+        Some(pw) => Some(derive_password_pair(pw).await?),
+        None => None,
+    };
+
+    let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut tx = app.db.begin().await.map_err(db_err)?;
+
+    let admin_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM users WHERE is_admin = true ORDER BY id FOR UPDATE")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+    let mut revoke_digests: Vec<Vec<u8>> = Vec::new();
+    let mut clear_names: Vec<String> = vec![uname.to_string()];
+
+    if let Some(uid) = target_id {
+        let primary_id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM users ORDER BY id ASC LIMIT 1")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let row: Option<(String, bool)> =
+            sqlx::query_as("SELECT username, is_admin FROM users WHERE id = $1 FOR UPDATE")
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((old_username, was_admin)) = row else {
+            return Err((StatusCode::NOT_FOUND, "用户不存在".to_string()));
+        };
+        if primary_id == Some(uid) && uname != old_username {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "初始管理员用户名由部署配置 RX_AMANE_OWNER 决定，不可修改".to_string(),
+            ));
+        }
+        if was_admin && !req.is_admin && admin_ids.len() <= 1 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "不能取消系统唯一管理员的权限".to_string(),
+            ));
+        }
+        if uid == owner.id && !req.is_admin {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "不能取消当前登录账号的管理员权限".to_string(),
+            ));
+        }
+
+        if let Some((salt, hash)) = derived {
+            sqlx::query(
+                "UPDATE users SET username = $1, is_admin = $2, password_hash = $3, salt = $4 WHERE id = $5",
+            )
+            .bind(uname)
+            .bind(req.is_admin)
+            .bind(&hash)
+            .bind(&salt)
+            .bind(uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("保存用户失败: {e}")))?;
+
+            let current_digest = token_digest_bytes(&owner.token);
+            revoke_digests = sqlx::query_scalar(
+                "UPDATE access_tokens SET revoked_at = now()
+                 WHERE user_id = $1 AND digest <> $2 AND revoked_at IS NULL
+                 RETURNING digest",
+            )
+            .bind(uid)
+            .bind(&current_digest)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else if req.passwordless {
+            let empty: &[u8] = &[];
+            sqlx::query(
+                "UPDATE users SET username = $1, is_admin = $2, password_hash = $3, salt = $3 WHERE id = $4",
+            )
+            .bind(uname)
+            .bind(req.is_admin)
+            .bind(empty)
+            .bind(uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("保存用户失败: {e}")))?;
+
+            let current_digest = token_digest_bytes(&owner.token);
+            revoke_digests = sqlx::query_scalar(
+                "UPDATE access_tokens SET revoked_at = now()
+                 WHERE user_id = $1 AND digest <> $2 AND revoked_at IS NULL
+                 RETURNING digest",
+            )
+            .bind(uid)
+            .bind(&current_digest)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query("UPDATE users SET username = $1, is_admin = $2 WHERE id = $3")
+                .bind(uname)
+                .bind(req.is_admin)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("保存用户失败: {e}")))?;
+
+            if was_admin && !req.is_admin {
+                revoke_digests = sqlx::query_scalar(
+                    "UPDATE access_tokens SET revoked_at = now()
+                     WHERE user_id = $1 AND revoked_at IS NULL
+                     RETURNING digest",
+                )
+                .bind(uid)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            } else {
+                // 让 CachedToken 中的 username / is_admin 下次请求立即刷新
+                revoke_digests = sqlx::query_scalar(
+                    "SELECT digest FROM access_tokens WHERE user_id = $1 AND revoked_at IS NULL",
+                )
+                .bind(uid)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                tx.commit().await.map_err(db_err)?;
+                for raw in &revoke_digests {
+                    app.token_cache.invalidate(&digest_hex(raw)).await;
+                }
+                clear_names.push(old_username);
+                for n in clear_names {
+                    app.clear_failed_login(&n).await;
+                }
+                return Ok(Json(json!({
+                    "status": "ok",
+                    "message": "用户账号与权限已保存"
+                })));
+            }
+        }
+        clear_names.push(old_username);
+    } else {
+        let source_revision: String =
+            sqlx::query_scalar("SELECT source_revision FROM users ORDER BY id ASC LIMIT 1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let (salt, hash) = derived.unwrap_or_default();
+        sqlx::query(
+            "INSERT INTO users(username, password_hash, salt, server_id, source_revision, is_admin)
+             VALUES($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(uname)
+        .bind(&hash)
+        .bind(&salt)
+        .bind(&app.server_id)
+        .bind(&source_revision)
+        .bind(req.is_admin)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("创建用户失败: {e}")))?;
+    }
+
+    tx.commit().await.map_err(db_err)?;
+    invalidate_token_caches(&app, &revoke_digests).await;
+    for n in clear_names {
+        app.clear_failed_login(&n).await;
+    }
+
+    Ok(Json(json!({
+        "status": "ok",
+        "message": if target_id.is_some() { "用户账号与权限已保存" } else { "新用户账号已创建" }
+    })))
+}
+
+pub async fn delete_user(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+    Path(raw_id): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    let uid = raw_id
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "无效的用户 ID".to_string()))?;
+    if uid == owner.id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "不能删除当前正在登录的管理员账号".to_string(),
+        ));
+    }
+
+    let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut tx = app.db.begin().await.map_err(db_err)?;
+
+    let admin_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM users WHERE is_admin = true ORDER BY id FOR UPDATE")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    let primary_id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM users ORDER BY id ASC LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    if primary_id == Some(uid) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "不能删除初始部署主账号".to_string(),
+        ));
+    }
+
+    let target: Option<(String, bool)> =
+        sqlx::query_as("SELECT username, is_admin FROM users WHERE id = $1 FOR UPDATE")
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    let Some((username, is_target_admin)) = target else {
+        return Err((StatusCode::NOT_FOUND, "用户不存在".to_string()));
+    };
+    if !can_delete_admin(is_target_admin, admin_ids.len()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "不能删除系统唯一的管理员账号".to_string(),
+        ));
+    }
+
+    let digests: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT digest FROM access_tokens WHERE user_id = $1")
+            .bind(uid)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(uid)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+
+    invalidate_token_caches(&app, &digests).await;
+    app.clear_failed_login(&username).await;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "message": format!("已删除用户「{username}」")
+    })))
+}
+
+fn decode_token_digest_hex(raw: &str) -> std::result::Result<Vec<u8>, (StatusCode, String)> {
+    let trimmed = raw.trim();
+    let bytes = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(trimmed.as_bytes())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "无效的令牌摘要格式".to_string()))?;
+    if bytes.len() != 32 {
+        return Err((StatusCode::BAD_REQUEST, "令牌摘要长度无效".to_string()));
+    }
+    Ok(bytes)
+}
+
+pub async fn revoke_token_by_id(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+    Path(token_id): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    let digest_bytes = decode_token_digest_hex(&token_id)?;
+    let removed = sqlx::query_scalar::<_, Vec<u8>>(
+        "UPDATE access_tokens SET revoked_at = now()
+         WHERE digest = $1 AND revoked_at IS NULL
+         RETURNING digest",
+    )
+    .bind(&digest_bytes)
+    .fetch_all(&app.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let revoked = removed.len();
+    invalidate_token_caches(&app, &removed).await;
+    let revoked_self = removed.iter().any(|d| digest_hex(d) == owner.token_digest);
+
+    Ok(Json(json!({
+        "status": "ok",
+        "revoked": revoked,
+        "revoked_self": revoked_self,
+        "message": if revoked > 0 { "已注销该客户端设备" } else { "该设备会话已失效" }
+    })))
+}
+
+pub async fn revoke_other_sessions(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+) -> crate::Result<Json<Value>> {
+    let current_digest = token_digest_bytes(&owner.token);
+    let removed = sqlx::query_scalar::<_, Vec<u8>>(
+        "UPDATE access_tokens SET revoked_at = now()
+         WHERE digest <> $1 AND revoked_at IS NULL
+         RETURNING digest",
+    )
+    .bind(&current_digest)
+    .fetch_all(&app.db)
+    .await?;
+
+    let revoked = removed.len();
+    invalidate_token_caches(&app, &removed).await;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "revoked": revoked,
+        "message": format!("已注销其他 {revoked} 台设备")
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+    #[serde(default)]
+    revoke_others: bool,
+}
+
+pub async fn change_password(
+    State(app): State<App>,
+    Extension(owner): Extension<Owner>,
+    Json(req): Json<ChangePasswordRequest>,
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    if req.new_password.trim().is_empty() || req.new_password.len() < 4 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "新密码长度至少为 4 个字符".to_string(),
+        ));
+    }
+
+    let (salt, hash): (Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT salt, password_hash FROM users WHERE id = $1")
+            .bind(owner.id)
+            .fetch_one(&app.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let current = req.current_password;
+    let verified = tokio::task::spawn_blocking(move || {
+        pbkdf2::verify(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            ITERATIONS,
+            &salt,
+            current.as_bytes(),
+            &hash,
+        )
+        .is_ok()
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if !verified {
+        return Err((StatusCode::UNAUTHORIZED, "当前密码不正确".to_string()));
+    }
+
+    let new_salt = Uuid::new_v4();
+    let new_pw = req.new_password;
+    let new_hash = tokio::task::spawn_blocking(move || {
+        let mut out = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            ITERATIONS,
+            new_salt.as_bytes(),
+            new_pw.as_bytes(),
+            &mut out,
+        );
+        out
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    sqlx::query("UPDATE users SET password_hash = $1, salt = $2 WHERE id = $3")
+        .bind(new_hash.as_slice())
+        .bind(new_salt.as_bytes().as_slice())
+        .bind(owner.id)
+        .execute(&app.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    app.clear_failed_login(&owner.name).await;
+
+    let mut revoked_others = 0usize;
+    if req.revoke_others {
+        let current_digest = token_digest_bytes(&owner.token);
+        let removed = sqlx::query_scalar::<_, Vec<u8>>(
+            "UPDATE access_tokens SET revoked_at = now()
+             WHERE user_id = $1 AND digest <> $2 AND revoked_at IS NULL
+             RETURNING digest",
+        )
+        .bind(owner.id)
+        .bind(&current_digest)
+        .fetch_all(&app.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        revoked_others = removed.len();
+        invalidate_token_caches(&app, &removed).await;
+    }
+
+    Ok(Json(json!({
+        "status": "ok",
+        "revoked_others": revoked_others,
+        "message": if req.revoke_others {
+            format!("密码已更新，并已注销其他 {revoked_others} 台设备")
+        } else {
+            "所有者登录密码已更新".to_string()
+        }
+    })))
 }
 
 #[cfg(test)]
@@ -1042,5 +1778,74 @@ mod tests {
         q.add("ItemId", "work_1").unwrap();
         assert!(q.add("item_id", "work_1").is_ok());
         assert!(q.add("itemid", "work_2").is_err());
+    }
+
+    #[test]
+    fn session_playback_transitions_update_and_clear_state() {
+        let now = super::Utc::now();
+        let started = super::next_session_state(
+            None,
+            now,
+            Some("work_7"),
+            Some(7),
+            Some("TEST-007"),
+            Some(3_600_000_000),
+            120_000_000,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(started.now_playing_item_id.as_deref(), Some("work_7"));
+        assert_eq!(started.now_playing_work_id, Some(7));
+        assert!(!started.is_paused);
+        assert!(!started.next_part_prewarmed);
+
+        let prewarmed = super::next_session_state(
+            Some(started),
+            now,
+            Some("work_7"),
+            Some(7),
+            None,
+            None,
+            3_100_000_000,
+            true,
+            false,
+            true,
+        );
+        assert!(prewarmed.is_paused);
+        assert!(prewarmed.next_part_prewarmed);
+        assert_eq!(prewarmed.now_playing_name.as_deref(), Some("TEST-007"));
+
+        let stopped = super::next_session_state(
+            Some(prewarmed),
+            now,
+            Some("work_7"),
+            Some(7),
+            Some("TEST-007"),
+            None,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert!(stopped.now_playing_item_id.is_none());
+        assert!(stopped.now_playing_work_id.is_none());
+        assert!(!stopped.is_paused);
+        assert!(!stopped.next_part_prewarmed);
+    }
+
+    #[test]
+    fn validates_sha256_token_digest_hex() {
+        let ok = "a".repeat(64);
+        assert_eq!(super::decode_token_digest_hex(&ok).unwrap().len(), 32);
+        assert!(super::decode_token_digest_hex("not-hex").is_err());
+        assert!(super::decode_token_digest_hex("abcd").is_err());
+    }
+
+    #[test]
+    fn deleting_the_last_admin_is_rejected() {
+        assert!(!super::can_delete_admin(true, 1));
+        assert!(super::can_delete_admin(true, 2));
+        assert!(super::can_delete_admin(false, 0));
     }
 }

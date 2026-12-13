@@ -1,67 +1,129 @@
 # rx-amane
 
-面向个人 115 收藏的 Rust 虚拟媒体库。目标是复用小雅魔改 AList 和 PostgreSQL，只新增一个应用容器，为同一位所有者提供 Web 海报墙和 Emby 服务。
+面向个人 115 收藏的纯 Rust 私人媒体库与 Emby 兼容服务端，直连小雅魔改 AList 与 PostgreSQL，提供 Web 海报墙、自动刮削与 302 直链播放。
 
-当前实现覆盖 P1 的人工入库与播放。Rust 服务内嵌 Vue 3 管理界面，支持小雅只读分页扫描、手动绑定版本和分段、Emby Movie 浏览、302 直链、外挂字幕和分段续播。自动识别和站点刮削属于 P2。
+项目当前为自部署源码版本，持续开发中（`Cargo.toml` 设置 `publish = false`，仓库暂未附带 `LICENSE` 文件）。现已覆盖目录扫描、番号识别、多站聚合刮削、字幕搜索与转换、播放后预览图生成、收藏与自定义标签，以及 Emby/Web 会话管理。
 
-| 阅读入口 | 解决的问题 |
-| --- | --- |
-| [架构与接口](specs/private-library/TECH.md) | 哪些代码可以移植，如何隔离网盘与刮削流量，播放时如何选择片源 |
-| [PostgreSQL 数据设计](specs/private-library/DATABASE.md) | 如何区分作品、版本、分段和路径，如何安全对账与重新刮削 |
-| [开发清单](specs/private-library/PLAN.md) | 开发依赖、交付顺序和验收条件 |
-| [小雅部署契约](specs/private-library/P0.md) | 魔改版实测响应、签名、权限、对账条件与 115 待验项 |
+## 为什么做这个设计
 
-## 本地启动
+常规 Emby 搭配 STRM 需要在网盘或本地生成并维护大量目录文件，刮削和播放记录也容易和家庭媒体库混用同一套服务标识。`rx-amane` 把私人库独立收口为一个单二进制服务：
 
-使用 Rust、PostgreSQL 16 和小雅魔改 AList。在项目根目录复制 [配置示例](config.example.toml) 为 `config.toml`。扫描根使用不含挂载前缀的绝对路径，不能相互包含。小雅只读账号的可见路径应和下载路径一致。
+- 服务端采用 Axum、SQLx 和 Tokio 编写，Vue 3 管理界面构建为单个 [web_ui/index.html](web_ui/index.html) 编译进二进制，运行时不需要 Python、外部 Amane 进程或 Node.js。
+- 媒体索引、刮削结果、播放进度和本地图片缓存全部保存在 PostgreSQL 与 `data/images/`，不向小雅或 115 写入 STRM 或 NFO 文件。
+- 服务持有独立的 `server_id`、数据库角色 `rx_amane` 与设备会话表；`/Users/Public` 固定返回空数组 `[]`，不向未认证客户端暴露用户名。
+- 正片播放走 AList 302 直链，视频暂停或停止释放连接后才异步触发抽帧预览（全局并发为 1），经本地回环 `Range` 代理透传播放器 `User-Agent`，降低触发 115 频控的概率。
 
-用环境变量注入凭据。下列命令用于新建本地开发库，已有配置时保留原文件。
+## 快速启动
 
-```sh
-umask 077
-cp config.example.toml config.toml
-cat > .env <<EOF
-POSTGRES_PASSWORD=$(openssl rand -hex 24)
-RX_AMANE_DB_PASSWORD=$(openssl rand -hex 24)
-RX_AMANE_OWNER_PASSWORD=$(openssl rand -hex 12)
-EOF
-```
+### 运行环境要求
 
-在 `.env` 中加入小雅只读账号的 `RX_AMANE_ALIST_PASSWORD`，启用双因素登录时再加 Base32 格式的 `RX_AMANE_ALIST_OTP_SECRET`。使用 shell 引号保护特殊字符。
+- **必填服务**：运行中的小雅魔改 AList（建议为 `rx-amane` 单独创建只读账号，且该账号 `base_path` 保持 `/`），以及 PostgreSQL 16（本地可用 Docker 自动拉起）。
+- **本地源码编译**：Rust 工具链（`cargo`、`rustc`）、`nc`（`start.sh` 用于探测数据库端口）。
+- **可选组件**：
+  - `ffmpeg`（需在 `PATH` 中）：用于在视频暂停或结束播放后生成动态 GIF / 静态 JPG 预览；缺少时跳过预览生成，不影响主流程。
+  - Node.js 22：仅在修改 `frontend/` 源码时需要执行重新打包。
+
+### 使用脚本本地启动
+
+复制配置模板并填写关键配置，建议给 `.env` 设置仅所有者可读权限：
 
 ```sh
-docker compose --env-file .env -p rx-amane -f deploy/postgres.yml up -d
-set -a
-source .env
-set +a
-cargo run --locked
+cp .env.example .env
+chmod 600 .env
 ```
 
-本地数据库仅监听 `127.0.0.1:15432`。复用现有 PostgreSQL 时，由数据库管理员在空实例或尚无同名角色和库的实例上执行 [bootstrap.sql](deploy/bootstrap.sql)，例如 `psql -U postgres -d postgres -f deploy/bootstrap.sql`，执行前导出 `RX_AMANE_DB_PASSWORD`。应用以 `rx_amane` 角色连接同名数据库，启动时执行 SQLx 迁移。首次启动写入所有者密码哈希和独立 Server ID。更换所有者、小雅地址、账号或前缀时服务拒绝复用旧索引。
+在 `.env` 中填入：
 
-## 入库与播放
+1. `RX_AMANE_OWNER` 与 `RX_AMANE_OWNER_PASSWORD`（首次启动会初始化写入数据库）。
+2. `POSTGRES_PASSWORD` 与 `RX_AMANE_DB_PASSWORD`（使用内置 Postgres Compose 时两者保持一致）。
+3. `RX_AMANE_ALIST_BASE_URL`、`RX_AMANE_ALIST_USERNAME`、`RX_AMANE_ALIST_PASSWORD`、`RX_AMANE_ROOTS`（不带挂载前缀的小雅目录，多个用英文逗号或 JSON 数组分隔）。
 
-1. 在 [本机 Web](http://127.0.0.1:18096/) 使用配置中的 `owner` 和首次初始化的 `RX_AMANE_OWNER_PASSWORD` 登录。Emby 客户端使用相同地址和账号，支持根路径及 `/emby`。仅向受控网络开放服务。
-2. 在「任务中心」按根目录点击「立即增量同步」。扫描受小雅目录缓存影响。失败批次保留已有片源，重新扫描会从根开始。
-3. 在「待确认文件」点击「手动绑定」。同一作品填写相同番号。分段填写相同版本名和不同段号，另一个完整版本填写新版本名和段号 1。已知总段数时填写总数，首段可用后版本才出现在列表。
-4. 点击海报墙中的作品，在详情抽屉选择版本与分段。数据总览的「继续观看」可直接续播上次选择的版本和分段。暂停或关闭抽屉后，页面按服务端保存的进度更新。
-5. 浏览器使用原生视频播放，客户端必须能访问 302 指向的主机。Web 支持 VTT，以及从 UTF-8 编码的 SRT、ASS、SSA 转换的 WebVTT。ASS 和 SSA 转换保留对白与时间轴，字体、定位和动画特效需用支持原始字幕的 Emby 播放器查看。退出登录会撤销当前令牌。
+启动服务：
 
-## 前端构建
+```sh
+./start.sh
+```
 
-[前端源码](frontend/src/App.vue) 沿用 [rx-emby 的 Vue 组件和主题](https://github.com/Clowrain/rx-emby/tree/37862b4fb9167b1d3408164b1d9e5a353887f3b4/frontend/src)，界面和请求按私人库接口适配。修改前端后在项目根目录执行以下命令，更新随仓库分发的 [Web 页面](web_ui/index.html)。Rust 编译时嵌入该文件，运行时无需 Node.js 或外部样式服务。
+`start.sh` 会自动加载 `.env`。当 `RX_AMANE_DB_PORT=15432` 且本机该端口未监听时，脚本会自动调用 `docker compose -p rx-amane -f deploy/postgres.yml up -d` 拉起 PostgreSQL 容器，随后编译 release 二进制（macOS 上自动携带 `CARGO_PROFILE_RELEASE_DEBUG=true`）并启动监听（默认配置示例为 `0.0.0.0:18096`）。
+
+使用 debug 模式开发调试时可执行：
+
+```sh
+./start.sh --dev
+```
+
+## Docker 与 CI 部署
+
+项目根目录提供多阶段构建的 [Dockerfile](Dockerfile)，基础镜像已内置 `ca-certificates`、`ffmpeg` 与 `tzdata`，默认监听 `0.0.0.0:18096`，数据目录为 `/data`。
+
+构建并运行容器示例：
+
+```sh
+docker build -t rx-amane:local .
+docker run -d \
+  --name rx-amane \
+  --env-file .env \
+  -p 18096:18096 \
+  -v $(pwd)/data:/data \
+  rx-amane:local
+```
+
+> [!WARNING]
+> 若数据库也跑在同一宿主机或另一个 Docker Compose 网络中，请确保容器内的 `RX_AMANE_DB_HOST` 可到达 PostgreSQL，并将数据库按 [deploy/bootstrap.sql](deploy/bootstrap.sql) 完成初始化。
+
+仓库在 [.github/workflows/docker.yml](.github/workflows/docker.yml) 配置了 GitHub Actions：推送到 `main` / `master` 或打 `v*` 标签时，会先执行前端构建与 `cargo test --locked`，通过后自动构建并推送 `linux/amd64` 与 `linux/arm64` 多架构镜像到 `ghcr.io/<owner>/rx-amane`。
+
+## 环境变量与配置说明
+
+运行时优先从 `.env` 或进程环境变量读取配置（仅在未设置 `RX_AMANE_ALIST_BASE_URL` 且存在 `config.toml` 时才会回退读取 TOML，配置字段参见 [config.example.toml](config.example.toml)）。完整说明见 [.env.example](.env.example)：
+
+| 变量名 | 默认值 / 示例 | 说明 |
+| --- | --- | --- |
+| `RX_AMANE_LISTEN` | `127.0.0.1:18096`（`.env.example` 为 `0.0.0.0:18096`） | HTTP 服务监听地址与端口 |
+| `RX_AMANE_OWNER` | `owner` | 私人库唯一所有者用户名 |
+| `RX_AMANE_OWNER_PASSWORD` | 无（必填） | 所有者密码，仅首次启动初始化写入 |
+| `RX_AMANE_DB_HOST` | `127.0.0.1` | PostgreSQL 主机地址 |
+| `RX_AMANE_DB_PORT` | `15432` | PostgreSQL 端口 |
+| `RX_AMANE_DB_PASSWORD` | 无（必填） | 数据库角色 `rx_amane` 的密码 |
+| `POSTGRES_PASSWORD` | 无（使用内置 Compose 时必填） | `deploy/postgres.yml` 中 `postgres` 管理员密码 |
+| `RX_AMANE_ALIST_BASE_URL` | 无（必填） | 小雅 AList 基址，不带末尾斜杠 |
+| `RX_AMANE_ALIST_USERNAME` | 无（必填） | 小雅只读账号 |
+| `RX_AMANE_ALIST_PASSWORD` | 无（必填） | 小雅只读账号密码 |
+| `RX_AMANE_ALIST_OTP_SECRET` | 空 | 可选，小雅 2FA Base32 密钥 |
+| `RX_AMANE_PATH_PREFIX` | 空 | 可选，小雅全局挂载前缀（如 `/xiaoya`） |
+| `RX_AMANE_ROOTS` | 无（必填） | 扫描根目录，如 `/115/A,/115/B` 或 JSON 数组；根目录之间不可互相包含 |
+| `RX_AMANE_PAGE_SIZE` | `100` | 小雅 `/api/fs/list` 单页条数 |
+| `RX_AMANE_SITE_COOKIE_<SITE>` | 空 | 可选，覆盖指定站点 Cookie（如 `RX_AMANE_SITE_COOKIE_JAVDB`） |
+
+代理地址、自定义刮削域名、站点头与 Cookie、字段锁与优先级等策略保存在数据库 `system_configs` 表中，登录后可在 Web 管理端「网络与刮削」标签页直接修改并热生效。
+
+> [!IMPORTANT]
+> 首次启动会在数据库 `users` 表写入所有者账号与来源摘要（`alist_base_url`、`alist_username`、`path_prefix`）。后续若更换所有者或小雅来源配置，服务会拒绝复用旧数据库，需先迁移或重建库再启动。
+
+## 使用方式
+
+1. 浏览器打开 `http://127.0.0.1:18096/`（或局域网 IP 对应端口），用 `RX_AMANE_OWNER` 和 `RX_AMANE_OWNER_PASSWORD` 登录管理端；Emby 客户端同样填写该地址与账号密码，兼容根路径和 `/emby` 前缀。
+2. 在「任务中心」触发目录扫描。扫描到的媒体文件会按文件名提取番号并进入后台刮削队列；未能识别番号的文件也会直接进入海报墙，后续可在作品详情里手动补充或修改番号。
+3. 在「海报墙」浏览封面与详情，可切换收藏、管理自定义标签并批量整理作品。
+4. 点击播放直接返回 AList 302 直链，服务端按版本和分段记录进度，可在「数据总览」的「继续观看」里直接续播。如果环境中安装有 `ffmpeg`，视频暂停或结束播放后会自动抽取片段生成预览图，Web 端平时展示静态海报、悬停时播放 GIF，不支持动图的客户端自动接收静态图片。
+5. 播放页支持读取网盘外挂 VTT 及 UTF-8 编码的 SRT / ASS / SSA（服务端转换为 WebVTT），也可在作品详情内搜索并绑定在线字幕。
+
+## 前端构建与测试
+
+日常运行服务端不需要 Node.js；如果修改了 `frontend/` 下的界面或 API 封装，必须先重新生成 [web_ui/index.html](web_ui/index.html)，再编译或运行 Rust 测试：
 
 ```sh
 cd frontend
 npm ci
 npm run build
 cd ..
-cargo build --locked
+cargo test --locked
 ```
 
-## 使用边界
+## 相关文档
 
-- 扫描授权目录中的真实文件。索引、元数据和播放记录存入私人数据库，图片存入私人缓存。无需生成 STRM、NFO 或整理网盘原件。
-- 服务内用 Rust 实现番号识别、站点刮削、聚合和代理策略。运行时不依赖 Amane 进程、Python 或相邻源码目录。
-- 家庭库和私人库使用不同的服务标识、账号、数据库角色、缓存和入口。共用设备只登录家庭库。
-- 上游参考版本及实现差异见[源码基线](specs/private-library/TECH.md#源码基线)。
+- [specs/private-library/TECH.md](specs/private-library/TECH.md)：模块边界、网络代理隔离与选源逻辑
+- [specs/private-library/DATABASE.md](specs/private-library/DATABASE.md)：核心表结构与安全对账说明
+- [specs/private-library/P0.md](specs/private-library/P0.md)：小雅 AList 部署契约与实测注意事项
+- [specs/private-library/PLAN.md](specs/private-library/PLAN.md)：阶段交付清单与验收条件
+- [AGENTS.md](AGENTS.md)：面向 AI 编码助手的仓库上下文、命令与不变量约束

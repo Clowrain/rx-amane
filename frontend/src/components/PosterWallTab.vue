@@ -191,13 +191,13 @@ watch(
 
         <form class="flex items-center gap-2 flex-1 sm:flex-initial justify-end" @submit.prevent="resetAndLoad">
           <div class="relative w-full sm:w-64">
-            <Search class="w-3.5 h-3.5 rx-ink-3 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search class="w-3.5 h-3.5 rx-ink-3 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
             <input v-model="keyword" type="search" aria-label="搜索" placeholder="搜索番号、标题、演员或标签…"
-              class="rx-input w-full pl-8 pr-8 py-1.5 text-xs" @search="resetAndLoad" />
+              class="rx-input w-full pl-8 pr-9 py-1.5 text-base sm:text-xs" @search="resetAndLoad" />
             <button v-if="keyword" type="button" @click="keyword = ''; resetAndLoad()" aria-label="清除搜索"
-              class="absolute right-2.5 top-1/2 -translate-y-1/2 rx-ink-3"><X class="w-3.5 h-3.5" /></button>
+              class="absolute right-1 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center rounded-md rx-ink-3 hover:text-[var(--rx-ink)] cursor-pointer"><X class="w-3.5 h-3.5" aria-hidden="true" /></button>
           </div>
-          <button class="rx-btn rx-btn-primary px-3.5 py-1.5 text-xs shrink-0"><Search class="w-3.5 h-3.5" />搜索</button>
+          <button type="submit" class="rx-btn rx-btn-primary px-3.5 py-1.5 text-xs shrink-0"><Search class="w-3.5 h-3.5" aria-hidden="true" />搜索</button>
         </form>
       </div>
 
@@ -262,8 +262,9 @@ watch(
         <div class="flex flex-wrap items-center gap-2">
           <input
             v-model.trim="batchTagInput"
+            aria-label="批量标签名称"
             placeholder="输入标签名…"
-            class="rx-input px-2.5 py-1 text-xs w-36"
+            class="rx-input px-2.5 py-1 text-base sm:text-xs w-36"
             @keyup.enter="batchTagInput && runBatch({ add_tag: batchTagInput }, '已批量添加标签')"
           />
           <button
@@ -306,17 +307,17 @@ watch(
       <div
         v-for="n in 12"
         :key="n"
-        class="card rounded-2xl overflow-hidden animate-pulse h-72 sm:h-80 bg-slate-900/50"
+        class="rx-skeleton rounded-2xl h-72 sm:h-80"
       ></div>
     </div>
-    <div v-else-if="items.length === 0" class="card rounded-2xl text-center py-16 space-y-2.5">
-      <div class="w-12 h-12 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto text-slate-400">
+    <div v-else-if="items.length === 0" class="rx-card text-center py-16 space-y-2.5">
+      <div class="w-12 h-12 rounded-2xl bg-[var(--rx-surface-well)] border border-[var(--rx-border)] flex items-center justify-center mx-auto rx-ink-3">
         <Film class="w-6 h-6" :stroke-width="1.75" aria-hidden="true" />
       </div>
-      <div class="text-sm font-medium text-slate-200">{{ search || favoriteOnly || activeTag || quickFilter ? '当前筛选条件下没有影视' : '暂无已入库影视' }}</div>
-      <div class="text-xs text-slate-400">
-        <button v-if="search || favoriteOnly || activeTag || quickFilter" class="rx-primary-text hover:underline" @click="keyword = ''; search = ''; favoriteOnly = false; activeTag = ''; quickFilter = ''; offset = 0">清除筛选条件</button>
-        <button v-else class="rx-primary-text hover:underline" @click="emit('navigate', 'tasks')">前往任务中心执行目录扫描</button>
+      <div class="text-sm font-medium rx-ink">{{ search || favoriteOnly || activeTag || quickFilter ? '当前筛选条件下没有影视' : '暂无已入库影视' }}</div>
+      <div class="text-xs rx-ink-3">
+        <button type="button" v-if="search || favoriteOnly || activeTag || quickFilter" class="rx-primary-text hover:underline cursor-pointer" @click="keyword = ''; search = ''; favoriteOnly = false; activeTag = ''; quickFilter = ''; offset = 0">清除筛选条件</button>
+        <button type="button" v-else class="rx-primary-text hover:underline cursor-pointer" @click="emit('navigate', 'tasks')">前往任务中心执行目录同步</button>
       </div>
     </div>
     <div v-else class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
@@ -334,17 +335,17 @@ watch(
     </div>
     <div
       v-if="!loading && total > 0"
-      class="card rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 tabular-nums"
+      class="rx-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 tabular-nums"
     >
-      <span class="text-xs text-slate-400">
-        共 <strong class="text-white font-mono">{{ total.toLocaleString() }}</strong> 项 · 第
-        <strong class="text-emerald-400 font-mono">{{ currentPage }}</strong> / {{ totalPages }} 页
+      <span class="text-xs rx-ink-3">
+        共 <strong class="rx-ink font-mono">{{ total.toLocaleString() }}</strong> 项 · 第
+        <strong class="rx-primary-text font-mono">{{ currentPage }}</strong> / {{ totalPages }} 页
       </span>
       <div class="flex items-center gap-2">
         <button
           type="button"
           @click="scrollToTop"
-          class="cursor-pointer bg-slate-900 hover:bg-slate-800 border border-slate-700/80 px-2.5 py-1 rounded-lg text-xs text-slate-300 transition-colors flex items-center gap-1"
+          class="rx-btn px-2.5 py-1.5 text-xs"
         >
           <ArrowUp class="w-3.5 h-3.5" aria-hidden="true" />
           <span>返回顶部</span>
@@ -353,7 +354,7 @@ watch(
           type="button"
           @click="changePage(-1)"
           :disabled="offset === 0"
-          class="cursor-pointer bg-slate-900 hover:bg-slate-800 border border-slate-700/80 disabled:opacity-35 disabled:cursor-not-allowed px-2.5 py-1 rounded-lg text-xs transition-colors flex items-center gap-1"
+          class="rx-btn px-2.5 py-1.5 text-xs"
         >
           <ChevronLeft class="w-3.5 h-3.5" aria-hidden="true" />
           <span>上一页</span>
@@ -362,7 +363,7 @@ watch(
           type="button"
           @click="changePage(1)"
           :disabled="offset + pageSize >= total"
-          class="cursor-pointer bg-slate-900 hover:bg-slate-800 border border-slate-700/80 disabled:opacity-35 disabled:cursor-not-allowed px-2.5 py-1 rounded-lg text-xs transition-colors flex items-center gap-1"
+          class="rx-btn px-2.5 py-1.5 text-xs"
         >
           <span>下一页</span>
           <ChevronRight class="w-3.5 h-3.5" aria-hidden="true" />

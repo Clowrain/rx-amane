@@ -64,7 +64,7 @@ function handleSelectTab(key) {
           <div class="flex items-center gap-1.5">
             <span class="font-extrabold text-[15px] tracking-tight rx-ink">RX-Amane</span>
             <span class="rx-badge-primary px-1.5 py-0.5 text-[9.5px] font-bold font-mono rounded-md leading-none">
-              PRO
+              PRIVATE
             </span>
           </div>
           <p class="text-[10.5px] rx-ink-3 mt-0.5 truncate">私人媒体库与直链播放</p>

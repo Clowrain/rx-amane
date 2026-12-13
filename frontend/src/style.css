@@ -649,38 +649,38 @@ header.rx-topbar::before {
   border-color: var(--rx-danger-border);
 }
 
-/* Segmented Pill Tabs */
-:where(.rx-tabs) {
-  display: inline-flex;
-}
-.rx-tabs {
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.25rem;
-  padding: 0.25rem;
-  border-radius: var(--rx-r-ctrl);
-  background: var(--rx-surface-well);
-  border: 1px solid var(--rx-border);
-}
-.rx-tab {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--rx-ink-3);
-  padding: 0.4rem 0.85rem;
-  border-radius: 9px;
-  font-size: 0.75rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 150ms ease;
-}
-.rx-tab:hover:not(:disabled) {
-  color: var(--rx-ink);
-}
-.rx-tab-active {
-  background: var(--rx-surface-solid);
-  color: var(--rx-primary);
-  border-color: var(--rx-primary-border);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+/* Segmented Pill Tabs — placed in @layer components so Tailwind utilities (p-0, rounded-full, gap-0.5) override cleanly */
+@layer components {
+  .rx-tabs {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.25rem;
+    border-radius: var(--rx-r-ctrl);
+    background: var(--rx-surface-well);
+    border: 1px solid var(--rx-border);
+  }
+  .rx-tab {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--rx-ink-3);
+    padding: 0.4rem 0.85rem;
+    border-radius: 9px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 150ms ease;
+  }
+  .rx-tab:hover:not(:disabled) {
+    color: var(--rx-ink);
+  }
+  .rx-tab-active {
+    background: var(--rx-surface-solid);
+    color: var(--rx-primary);
+    border-color: var(--rx-primary-border);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  }
 }
 
 /* Progress Bars */

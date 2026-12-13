@@ -21,11 +21,11 @@
                 RX-Amane 管理后台
               </h1>
               <span class="rx-badge-primary px-1.5 py-0.5 text-[10px] font-bold font-mono rounded-md leading-none">
-                PRO
+                PRIVATE
               </span>
             </div>
             <p class="text-xs rx-ink-3 mt-0.5">
-              仅限私人媒体库所有者登录
+              需系统管理员权限登录管理后台
             </p>
           </div>
         </div>
@@ -45,7 +45,7 @@
         <form method="post" class="space-y-4" @submit.prevent="handleSubmit">
           <div class="space-y-1.5">
             <label for="admin-username" class="block text-xs font-semibold rx-ink-2">
-              所有者账号 <span class="rx-danger-text" aria-hidden="true">*</span>
+              管理员账号 <span class="rx-danger-text" aria-hidden="true">*</span>
             </label>
             <input
               ref="usernameInputRef"
@@ -60,7 +60,7 @@
               enterkeyhint="next"
               required
               :disabled="submitting"
-              placeholder="请输入所有者账号"
+              placeholder="请输入管理员账号"
               :aria-invalid="Boolean(errorMsg)"
               class="rx-input w-full min-h-12 px-3.5 py-2.5 text-base sm:text-sm"
               @input="clearError"
@@ -113,7 +113,7 @@
         <div class="pt-3 border-t border-[var(--rx-border)] flex items-center justify-between text-[11px] rx-ink-3">
           <span class="flex items-center gap-1.5">
             <Lock class="w-3.5 h-3.5 rx-primary-text" aria-hidden="true" />
-            <span>所有者身份校验已启用</span>
+            <span>管理员权限校验已启用</span>
           </span>
           <span>Web 与 Emby 共用账号</span>
         </div>
@@ -158,7 +158,7 @@ function clearError() {
 async function handleSubmit() {
   const trimmedUser = username.value.trim()
   if (!trimmedUser) {
-    errorMsg.value = '请输入所有者账号'
+    errorMsg.value = '请输入管理员账号'
     usernameInputRef.value?.focus()
     return
   }

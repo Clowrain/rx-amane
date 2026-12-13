@@ -372,8 +372,24 @@ pub async fn serve() -> anyhow::Result<()> {
         .route("/Users/AuthenticateByName", post(auth::login));
     let admin = scanner::routes()
         .merge(admin::routes())
-        .route("/auth/me", get(auth::admin_me))
+        .route("/auth/password", post(auth::change_password))
+        .route("/sessions", get(auth::admin_sessions))
         .route("/sessions/revoke", post(auth::revoke_session_device))
+        .route("/sessions/revoke-others", post(auth::revoke_other_sessions))
+        .route(
+            "/users",
+            get(auth::admin_users_and_sessions).post(auth::save_user),
+        )
+        .route(
+            "/users/:user_id",
+            axum::routing::delete(auth::delete_user),
+        )
+        .route(
+            "/tokens/:token_id",
+            axum::routing::delete(auth::revoke_token_by_id),
+        )
+        .route_layer(middleware::from_fn(auth::require_admin))
+        .route("/auth/me", get(auth::admin_me))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::authorize));
     let router = Router::new()
         .merge(emby.clone())

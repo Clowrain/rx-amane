@@ -24,6 +24,30 @@ const subBindingId = ref(null)
 const drawerHoverPreview = ref(false)
 const customTagInput = ref('')
 const existingTags = ref([])
+const drawerRef = ref(null)
+let prevFocusedEl = null
+
+const fieldLabels = {
+  title: '展示标题',
+  original_title: '原题',
+  studio: '片商',
+  series: '系列',
+  release: '发行日期'
+}
+
+const contentTypeLabels = {
+  censored: '有码',
+  uncensored: '无码',
+  unidentified: '本地视频'
+}
+
+function fieldLabel(name) {
+  return fieldLabels[name] || name
+}
+
+function contentTypeLabel(ct) {
+  return contentTypeLabels[ct] || '未分类'
+}
 
 const primaryImage = computed(() => {
   const imgs = media.value?.Images || []
@@ -93,7 +117,41 @@ async function removeCustomTag(name) {
   }
 }
 
+function handleDrawerKeydown(e) {
+  if (e.key === 'Escape') {
+    e.stopPropagation()
+    if (editingField.value) {
+      editingField.value = null
+    } else if (showRenumber.value) {
+      showRenumber.value = false
+    } else {
+      emit('close')
+    }
+    return
+  }
+  if (e.key !== 'Tab' || !drawerRef.value) return
+  const focusables = Array.from(
+    drawerRef.value.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter(el => el.offsetParent !== null)
+  if (!focusables.length) return
+  const first = focusables[0]
+  const last = focusables[focusables.length - 1]
+  if (e.shiftKey) {
+    if (document.activeElement === first || !drawerRef.value.contains(document.activeElement)) {
+      e.preventDefault()
+      last.focus()
+    }
+  } else if (document.activeElement === last || !drawerRef.value.contains(document.activeElement)) {
+    e.preventDefault()
+    first.focus()
+  }
+}
+
 onMounted(async () => {
+  prevFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  nextTick(() => drawerRef.value?.focus())
   try {
     await loadDetail()
     if (props.resumeSourceId) {
@@ -119,7 +177,7 @@ function report(event) {
   playing.stoppedAt = event === 'Stopped' ? position : null
   const saved = request('/Sessions/Playing/' + event, {
     ItemId: props.mediaId, MediaSourceId: playing.part.Id, PlaySessionId: playing.session,
-    PositionTicks: position, RunTimeTicks: duration
+    PositionTicks: position, RunTimeTicks: duration, IsPaused: Boolean(player.paused)
   }, { keepalive: true })
   if (event !== 'Stopped') {
     saved.catch(error => toast.error(error.message))
@@ -203,7 +261,7 @@ async function toggleLock(name) {
       locked,
       value: locked ? currentFieldValue(name) : null
     })
-    toast.success(locked ? `已锁定 ${name}` : `已解锁 ${name}`)
+    toast.success((locked ? '已锁定 ' : '已解锁 ') + fieldLabel(name))
     setTimeout(loadDetail, 600)
   } catch (e) {
     toast.error(e.message)
@@ -285,6 +343,7 @@ onBeforeUnmount(() => {
   controller.abort()
   window.removeEventListener('pagehide', stop)
   stop()
+  if (prevFocusedEl && prevFocusedEl.isConnected) prevFocusedEl.focus()
 })
 </script>
 
@@ -295,17 +354,18 @@ onBeforeUnmount(() => {
     aria-modal="true"
     aria-labelledby="drawer-media-title"
     class="rx-overlay fixed inset-0 z-50 flex justify-end"
+    @keydown="handleDrawerKeydown"
   >
     <div @click="$emit('close')" class="flex-1"></div>
-    <div class="rx-drawer w-full max-w-3xl sm:border-l h-full flex flex-col overscroll-contain">
+    <div ref="drawerRef" tabindex="-1" class="rx-drawer w-full max-w-3xl sm:border-l h-full flex flex-col overscroll-contain outline-none">
       <div class="px-4 sm:px-6 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 sm:py-4 border-b border-[var(--rx-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[var(--rx-topbar-bg)] backdrop-blur-md shrink-0">
         <div class="flex items-center justify-between gap-2 min-w-0">
           <div class="flex flex-wrap items-center gap-2 min-w-0">
-            <h2 id="drawer-media-title" class="text-base sm:text-lg font-bold rx-ink truncate">{{ media?.Name || '影视详情与多版本源明细' }}</h2>
+            <h2 id="drawer-media-title" class="text-base sm:text-lg font-bold rx-ink truncate">{{ media?.Name || '影视详情与版本选择' }}</h2>
             <span v-if="media" class="rx-badge-primary text-[11px] rounded-md px-2 py-0.5 font-mono">{{ media.Number }}</span>
-            <span v-if="media" class="text-[11px] rounded-md px-2 py-0.5 bg-[var(--rx-surface-well)] rx-ink-3">{{ media.ContentType || 'unknown' }}</span>
+            <span v-if="media" class="text-[11px] rounded-md px-2 py-0.5 bg-[var(--rx-surface-well)] rx-ink-3">{{ contentTypeLabel(media.ContentType) }}</span>
           </div>
-          <button @click="emit('close')" aria-label="关闭详情抽屉" class="rx-icon-btn w-9 h-9 sm:hidden"><X class="w-4 h-4" /></button>
+          <button type="button" @click="emit('close')" aria-label="关闭详情抽屉" class="rx-icon-btn w-9 h-9 sm:hidden"><X class="w-4 h-4" aria-hidden="true" /></button>
         </div>
         <div class="flex items-center gap-2">
           <button
@@ -323,7 +383,7 @@ onBeforeUnmount(() => {
         <section v-if="active" class="space-y-2">
           <h3 class="text-sm font-semibold rx-ink">{{ active.part.Name }}</h3>
           <video ref="video" :key="active.session" class="w-full max-h-[50vh] rounded-xl bg-black" controls playsinline
-            :src="active.source.DirectStreamUrl" @loadedmetadata="resume"
+            :src="active.source.DirectStreamUrl" @loadedmetadata="resume" @play="report('Progress')"
             @timeupdate="Date.now() - lastReport > 10000 && report('Progress')" @pause="report('Stopped')" @ended="report('Stopped')">
             <track v-for="sub in subtitles" :key="sub.Index" kind="subtitles" :label="sub.DisplayTitle"
               :src="sub.DeliveryUrl.replace('Stream.' + sub.Codec + '?', 'Stream.vtt?')" :default="sub.IsDefault" />
@@ -331,7 +391,7 @@ onBeforeUnmount(() => {
         </section>
 
         <!-- 刮削元数据与字段锁操作区 -->
-        <section class="card rounded-2xl p-4 space-y-3">
+        <section class="rx-card p-4 space-y-3">
           <div class="flex flex-wrap items-start gap-4">
             <div
               v-if="primaryImage || previewImage"
@@ -366,30 +426,35 @@ onBeforeUnmount(() => {
               </div>
               <div v-if="showRenumber" class="rx-well p-3 rounded-xl space-y-2">
                 <div class="flex gap-2">
-                  <input v-model.trim="renumberInput" class="rx-input flex-1 px-2.5 py-1.5 text-xs font-mono" placeholder="输入新番号" />
-                  <button @click="submitRenumber(false)" :disabled="busyAction" class="rx-btn rx-btn-primary px-3 py-1.5 text-xs">确认改号</button>
+                  <input v-model.trim="renumberInput" aria-label="输入新番号" class="rx-input flex-1 px-2.5 py-1.5 text-base sm:text-xs font-mono" placeholder="输入新番号" />
+                  <button type="button" @click="submitRenumber(false)" :disabled="busyAction" class="rx-btn rx-btn-primary px-3 py-1.5 text-xs">确认改号</button>
                 </div>
                 <div v-if="conflictWork" class="text-[11px] rx-warn-text space-y-1.5">
                   <p>{{ conflictWork.message }}</p>
-                  <button @click="submitRenumber(true)" class="rx-btn rx-btn-soft px-2.5 py-1 text-xs">确认合并版本</button>
+                  <button type="button" @click="submitRenumber(true)" class="rx-btn rx-btn-soft px-2.5 py-1 text-xs">确认合并版本</button>
                 </div>
               </div>
-              <div v-for="fname in ['title', 'original_title', 'studio', 'series', 'release']" :key="fname" class="flex items-center justify-between gap-2 py-0.5 border-b border-[var(--rx-border)]/50">
+              <div v-for="fname in ['title', 'original_title', 'studio', 'series', 'release']" :key="fname" class="flex items-center justify-between gap-2 py-1 border-b border-[var(--rx-border)]/50">
                 <div class="min-w-0 flex-1">
-                  <span class="rx-ink-3 mr-2">{{ fname }}:</span>
-                  <span v-if="editingField !== fname" class="rx-ink break-all">{{ currentFieldValue(fname) || '—' }}</span>
-                  <span v-else class="inline-flex gap-1.5 items-center">
-                    <input v-model="editValue" class="rx-input px-2 py-0.5 text-xs" />
-                    <button @click="saveEditField" class="rx-btn rx-btn-primary px-2 py-0.5 text-[11px]">保存</button>
-                    <button @click="editingField = null" class="rx-btn px-2 py-0.5 text-[11px]">取消</button>
+                  <span class="rx-ink-3 mr-2">{{ fieldLabel(fname) }}:</span>
+                  <span v-if="editingField !== fname" class="rx-ink break-all">
+                    <template v-if="currentFieldValue(fname)">{{ currentFieldValue(fname) }}</template>
+                    <span v-else class="rx-ink-3">暂无</span>
+                  </span>
+                  <span v-else class="inline-flex flex-wrap gap-1.5 items-center">
+                    <input v-model="editValue" :aria-label="'编辑' + fieldLabel(fname)" class="rx-input px-2 py-1 text-base sm:text-xs" @keyup.enter="saveEditField" />
+                    <button type="button" @click="saveEditField" class="rx-btn rx-btn-primary px-2.5 py-1 text-[11px]">保存</button>
+                    <button type="button" @click="editingField = null" class="rx-btn px-2.5 py-1 text-[11px]">取消</button>
                   </span>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
-                  <span v-if="fieldInfo(fname)?.sources?.length" class="text-[10px] font-mono rx-ink-3">{{ fieldInfo(fname).sources.join(',') }}</span>
-                  <button @click="startEditField(fname)" class="rx-icon-btn w-6 h-6" title="编辑并锁定"><Edit3 class="w-3 h-3" /></button>
-                  <button @click="toggleLock(fname)" class="rx-icon-btn w-6 h-6" :title="fieldInfo(fname)?.locked ? '已锁定，点击解锁' : '点击锁定'">
-                    <Lock v-if="fieldInfo(fname)?.locked" class="w-3 h-3 rx-primary-text" />
-                    <Unlock v-else class="w-3 h-3 rx-ink-3" />
+                  <span v-if="fieldInfo(fname)?.sources?.length" class="text-[10px] font-mono rx-ink-3">{{ fieldInfo(fname).sources.join(', ') }}</span>
+                  <button type="button" @click="startEditField(fname)" :aria-label="'编辑' + fieldLabel(fname)" :title="'编辑并锁定' + fieldLabel(fname)" class="rx-icon-btn w-8 h-8">
+                    <Edit3 class="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                  <button type="button" @click="toggleLock(fname)" :aria-label="(fieldInfo(fname)?.locked ? '解锁' : '锁定') + fieldLabel(fname)" :aria-pressed="Boolean(fieldInfo(fname)?.locked)" :title="fieldInfo(fname)?.locked ? '已锁定，点击解锁' : '点击锁定'" class="rx-icon-btn w-8 h-8">
+                    <Lock v-if="fieldInfo(fname)?.locked" class="w-3.5 h-3.5 rx-primary-text" aria-hidden="true" />
+                    <Unlock v-else class="w-3.5 h-3.5 rx-ink-3" aria-hidden="true" />
                   </button>
                 </div>
               </div>
@@ -417,8 +482,9 @@ onBeforeUnmount(() => {
                 <div class="flex gap-1.5">
                   <input
                     v-model.trim="customTagInput"
+                    aria-label="添加个人标签"
                     placeholder="添加个人标签，回车保存…"
-                    class="rx-input px-2.5 py-1 text-xs flex-1 max-w-60"
+                    class="rx-input px-2.5 py-1.5 text-base sm:text-xs flex-1 max-w-60"
                     @keyup.enter="addCustomTag()"
                   />
                   <button type="button" @click="addCustomTag()" :disabled="!customTagInput" class="rx-btn rx-btn-soft px-2.5 py-1 text-xs">
@@ -446,7 +512,7 @@ onBeforeUnmount(() => {
           <Layers class="w-4 h-4 rx-primary-text" />版本与分段
           <Loader2 v-if="loading" class="animate-spin w-4 h-4" />
         </h3>
-        <article v-for="part in media.Parts" :key="part.Id" class="card rounded-2xl p-4 space-y-3">
+        <article v-for="part in media.Parts" :key="part.Id" class="rx-card p-4 space-y-3">
           <div class="flex items-center justify-between gap-3 flex-wrap">
             <div class="space-y-1">
               <h4 class="text-sm font-semibold rx-ink">{{ part.Name }}</h4>

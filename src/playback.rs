@@ -41,12 +41,12 @@ async fn info(State(app): State<App>, Extension(owner): Extension<Owner>) -> Res
     let q = &owner.query;
     let item = q.get("ItemId").ok_or(BAD)?;
     let requested = q.get("MediaSourceId");
-    let target = resolve_source(&app, item, requested).await?;
+    let target = resolve_source(&app, owner.id, item, requested).await?;
     let session = Uuid::new_v4().simple().to_string();
     let media = if requested.is_some() || !item.starts_with("work_") {
         vec![target.media(&owner, &session)]
     } else {
-        library::sources(&app, &[target.work_id])
+        library::sources(&app, owner.id, &[target.work_id])
             .await?
             .iter()
             .filter(|s| s.part_no == 1)
@@ -83,13 +83,13 @@ async fn selected(app: &App, owner: &Owner, report: bool) -> Result<Source> {
     };
     let requested = q.get("MediaSourceId").or(remembered.as_deref());
     if report && requested.is_none() && item.starts_with("work_") {
-        let work = resolve_source(app, item, None).await?;
-        if library::sources(app, &[work.work_id]).await?.len() != 1 {
+        let work = resolve_source(app, owner.id, item, None).await?;
+        if library::sources(app, owner.id, &[work.work_id]).await?.len() != 1 {
             return Err(BAD);
         }
         return Ok(work);
     }
-    let source = resolve_source(app, item, requested).await?;
+    let source = resolve_source(app, owner.id, item, requested).await?;
     if let Some(k) = key {
         app.sessions.insert(k, source.id).await;
     }
@@ -111,7 +111,7 @@ async fn direct(
     Path(path): Path<String>,
     method: Method,
 ) -> Result<Response> {
-    let file = library::by_path(&app, &format!("/{path}")).await?;
+    let file = library::by_path(&app, owner.id, &format!("/{path}")).await?;
     let q = &owner.query;
     if let Some(id) = q.get("MediaSourceId") {
         if library::source_id(id)? != file.id {
@@ -156,6 +156,29 @@ async fn deliver(app: &App, owner: Owner, file: Source, method: Method) -> Resul
         .resolve(&file.logical_path, &owner.ua)
         .await
         .map_err(|_| UPSTREAM)?;
+    let item_id = file.item();
+    if app
+        .active_sessions
+        .get(&owner.token_digest)
+        .await
+        .and_then(|s| s.now_playing_item_id)
+        .as_deref()
+        != Some(item_id.as_str())
+    {
+        crate::auth::update_session_playback(
+            app,
+            &owner,
+            Some(&item_id),
+            Some(file.work_id),
+            Some(&file.title),
+            file.runtime_ticks,
+            0,
+            false,
+            false,
+            false,
+        )
+        .await;
+    }
     Response::builder()
         .status(StatusCode::FOUND)
         .header(header::LOCATION, url)
@@ -207,17 +230,10 @@ async fn record_progress(app: App, owner: Owner, on_stop: bool) -> Result<Status
         );
     }
     let item_id = f.item();
-    crate::auth::update_session_playback(
-        &app,
-        &owner,
-        Some(&item_id),
-        Some(&f.title),
-        runtime,
-        pos,
-        on_stop,
-        on_stop,
-    )
-    .await;
+    let is_paused = matches!(
+        owner.query.get("IsPaused"),
+        Some(v) if v.eq_ignore_ascii_case("true")
+    );
     let fraction = runtime.map_or(0., |n| pos as f64 / n as f64);
     sqlx::query("INSERT INTO play_histories(user_id,version_id,part_no,file_id,position_ticks,runtime_ticks,is_played)
         VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id,version_id,part_no) DO UPDATE SET file_id=$4,
@@ -225,7 +241,8 @@ async fn record_progress(app: App, owner: Owner, on_stop: bool) -> Result<Status
         is_played=play_histories.is_played OR $7,last_played_at=now()")
         .bind(owner.id).bind(f.version_id).bind(f.part_no).bind(f.id).bind(pos).bind(runtime).bind(fraction>=0.90)
         .execute(&app.db).await?;
-    if fraction >= 0.85 {
+    let mut next_prewarmed = false;
+    if !on_stop && fraction >= 0.85 {
         let next: Option<String> = sqlx::query_scalar(
             "SELECT logical_path FROM playable_files WHERE version_id=$1 AND part_no=$2::bigint+1",
         )
@@ -234,9 +251,23 @@ async fn record_progress(app: App, owner: Owner, on_stop: bool) -> Result<Status
         .fetch_optional(&app.db)
         .await?;
         if let Some(path) = next {
-            prewarm(&app, path, owner.ua);
+            next_prewarmed = true;
+            prewarm(&app, path, owner.ua.clone());
         }
     }
+    crate::auth::update_session_playback(
+        &app,
+        &owner,
+        Some(&item_id),
+        Some(f.work_id),
+        Some(&f.title),
+        runtime,
+        pos,
+        on_stop || is_paused,
+        on_stop,
+        next_prewarmed,
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -277,6 +308,7 @@ mod tests {
             ua: "ua".into(),
             query: EmbyQuery::default(),
             name: "owner".into(),
+            is_admin: true,
             device: "dev".into(),
             device_name: "Device".into(),
             client_name: "Client".into(),

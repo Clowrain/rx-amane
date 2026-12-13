@@ -121,6 +121,7 @@ const filteredPages = computed(() => {
     (p) =>
       p.label.toLowerCase().includes(q) ||
       p.groupTitle.toLowerCase().includes(q) ||
+      (p.subtitle || '').toLowerCase().includes(q) ||
       p.key.toLowerCase().includes(q)
   )
 })
@@ -225,7 +226,7 @@ function handleSelectMedia(media) {
                   {{ item.Name }}
                 </div>
                 <div class="text-[11px] rx-ink-3 font-mono truncate">
-                  电影 · {{ item.MediaSourceCount }} 个版本
+                  {{ item.ContentType === 'unidentified' ? '本地视频' : item.Number }} · {{ item.MediaSourceCount }} 个版本
                 </div>
               </div>
             </div>
