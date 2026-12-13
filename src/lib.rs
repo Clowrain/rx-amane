@@ -62,6 +62,7 @@ struct Service {
     active_sessions: moka::future::Cache<String, auth::ActiveSession>,
     subtitle_candidates: moka::future::Cache<String, subtitles::OnlineSubtitleCandidate>,
     scrape_notify: tokio::sync::Notify,
+    image_client_cache_enabled: std::sync::atomic::AtomicBool,
 }
 
 async fn bump_failed_login_counter_in(
@@ -314,6 +315,7 @@ pub async fn serve() -> anyhow::Result<()> {
     .await?;
     tx.commit().await?;
 
+    let initial_net_cfg = net::load_config(&db).await.unwrap_or_default();
     let app = Arc::new(Service {
         db,
         alist,
@@ -347,6 +349,9 @@ pub async fn serve() -> anyhow::Result<()> {
             .time_to_live(std::time::Duration::from_secs(1800))
             .build(),
         scrape_notify: tokio::sync::Notify::new(),
+        image_client_cache_enabled: std::sync::atomic::AtomicBool::new(
+            initial_net_cfg.image_client_cache_enabled,
+        ),
     });
     scraper::spawn_worker(app.clone());
     auth::spawn_cleanup(app.clone());

@@ -387,6 +387,7 @@ pub fn spawn_cleanup(app: App) {
                 )
                 .execute(&app.db)
                 .await;
+                crate::images::run_scheduled_cache_maintenance(&app).await;
             }
         }
     });
@@ -603,10 +604,12 @@ pub async fn private_response(req: Request, next: Next) -> Response {
         next.run(req).await
     };
     let headers = response.headers_mut();
-    headers.insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("private, no-store"),
-    );
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("private, no-store"),
+        );
+    }
     headers.insert(
         header::REFERRER_POLICY,
         header::HeaderValue::from_static("no-referrer"),

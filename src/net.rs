@@ -71,6 +71,21 @@ fn default_retries() -> u32 {
 fn default_rate() -> f64 {
     0.8
 }
+fn default_image_cache_max_mb() -> u64 {
+    4096
+}
+fn default_high_watermark() -> u8 {
+    90
+}
+fn default_low_watermark() -> u8 {
+    75
+}
+fn default_preview_mode() -> String {
+    "standard".to_owned()
+}
+fn default_preview_threads() -> u8 {
+    1
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScrapingNetworkConfig {
@@ -86,6 +101,18 @@ pub struct ScrapingNetworkConfig {
     pub chinese_preference: bool,
     #[serde(default = "default_true")]
     pub auto_preview_gif: bool,
+    #[serde(default = "default_true")]
+    pub image_client_cache_enabled: bool,
+    #[serde(default = "default_image_cache_max_mb")]
+    pub image_cache_max_mb: u64,
+    #[serde(default = "default_high_watermark")]
+    pub image_evict_high_watermark: u8,
+    #[serde(default = "default_low_watermark")]
+    pub image_evict_low_watermark: u8,
+    #[serde(default = "default_preview_mode")]
+    pub preview_mode: String,
+    #[serde(default = "default_preview_threads")]
+    pub preview_ffmpeg_threads: u8,
     #[serde(default)]
     pub official_routes: HashMap<String, String>,
     #[serde(default)]
@@ -109,6 +136,12 @@ impl Default for ScrapingNetworkConfig {
             default_rate_limit: default_rate(),
             chinese_preference: true,
             auto_preview_gif: true,
+            image_client_cache_enabled: true,
+            image_cache_max_mb: default_image_cache_max_mb(),
+            image_evict_high_watermark: default_high_watermark(),
+            image_evict_low_watermark: default_low_watermark(),
+            preview_mode: default_preview_mode(),
+            preview_ffmpeg_threads: default_preview_threads(),
             official_routes: HashMap::new(),
             field_priority: HashMap::new(),
             field_blacklist: HashMap::new(),
@@ -145,6 +178,17 @@ impl ScrapingNetworkConfig {
             self.default_rate_limit = 0.8;
         }
         self.default_rate_limit = self.default_rate_limit.clamp(0.1, 100.0);
+        self.image_cache_max_mb = self.image_cache_max_mb.min(1_048_576);
+        self.image_evict_high_watermark = self.image_evict_high_watermark.clamp(50, 99);
+        self.image_evict_low_watermark = self
+            .image_evict_low_watermark
+            .clamp(10, self.image_evict_high_watermark);
+        self.preview_mode = match self.preview_mode.trim().to_ascii_lowercase().as_str() {
+            "eco" => "eco".to_owned(),
+            "still_only" => "still_only".to_owned(),
+            _ => "standard".to_owned(),
+        };
+        self.preview_ffmpeg_threads = self.preview_ffmpeg_threads.clamp(1, 4);
         if let Some(p) = self.global_proxy.as_deref().map(str::trim) {
             if p.is_empty() {
                 self.global_proxy = None;
@@ -205,6 +249,12 @@ impl ScrapingNetworkConfig {
             "default_rate_limit": self.default_rate_limit,
             "chinese_preference": self.chinese_preference,
             "auto_preview_gif": self.auto_preview_gif,
+            "image_client_cache_enabled": self.image_client_cache_enabled,
+            "image_cache_max_mb": self.image_cache_max_mb,
+            "image_evict_high_watermark": self.image_evict_high_watermark,
+            "image_evict_low_watermark": self.image_evict_low_watermark,
+            "preview_mode": self.preview_mode,
+            "preview_ffmpeg_threads": self.preview_ffmpeg_threads,
             "official_routes": self.official_routes,
             "field_priority": self.field_priority,
             "field_blacklist": self.field_blacklist,
@@ -765,5 +815,32 @@ mod tests {
         assert!(NetClient::host_matches_owned("sub.javdb.com", &owned));
         assert!(!NetClient::host_matches_owned("c0.jdbstatic.com", &owned));
         assert!(!NetClient::host_matches_owned("pics.dmm.co.jp", &owned));
+    }
+
+    #[test]
+    fn clamps_nas_cache_and_preview_settings() {
+        let mut cfg = ScrapingNetworkConfig {
+            image_cache_max_mb: 9_999_999,
+            image_evict_high_watermark: 20,
+            image_evict_low_watermark: 95,
+            preview_mode: "  STILL_ONLY ".into(),
+            preview_ffmpeg_threads: 16,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.image_cache_max_mb, 1_048_576);
+        assert_eq!(cfg.image_evict_high_watermark, 50);
+        assert_eq!(cfg.image_evict_low_watermark, 50);
+        assert_eq!(cfg.preview_mode, "still_only");
+        assert_eq!(cfg.preview_ffmpeg_threads, 4);
+
+        let mut unknown = ScrapingNetworkConfig {
+            preview_mode: "invalid".into(),
+            preview_ffmpeg_threads: 0,
+            ..Default::default()
+        };
+        unknown.validate().unwrap();
+        assert_eq!(unknown.preview_mode, "standard");
+        assert_eq!(unknown.preview_ffmpeg_threads, 1);
     }
 }

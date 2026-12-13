@@ -42,25 +42,72 @@ fn cooldown() -> &'static Cache<i64, ()> {
     })
 }
 
-/// 按视频总时长自适应选择连续切片点（每段 2 秒左右以保证连贯播放感，避开片头片尾黑场）。
-pub fn compute_preview_segments(duration_sec: f64) -> Vec<(f64, f64)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    Standard,
+    Eco,
+    StillOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewOptions {
+    pub mode: PreviewMode,
+    pub ffmpeg_threads: u8,
+}
+
+impl Default for PreviewOptions {
+    fn default() -> Self {
+        Self {
+            mode: PreviewMode::Standard,
+            ffmpeg_threads: 1,
+        }
+    }
+}
+
+impl PreviewOptions {
+    pub fn from_config(cfg: &net::ScrapingNetworkConfig) -> Self {
+        let mode = match cfg.preview_mode.trim().to_ascii_lowercase().as_str() {
+            "eco" => PreviewMode::Eco,
+            "still_only" => PreviewMode::StillOnly,
+            _ => PreviewMode::Standard,
+        };
+        Self {
+            mode,
+            ffmpeg_threads: cfg.preview_ffmpeg_threads.clamp(1, 4),
+        }
+    }
+}
+
+/// 按视频总时长与预览功耗档位自适应选择连续切片点，避开片头片尾黑场。
+pub fn compute_preview_segments_for_mode(duration_sec: f64, mode: PreviewMode) -> Vec<(f64, f64)> {
+    if mode == PreviewMode::StillOnly {
+        let mid = if duration_sec.is_finite() && duration_sec > 2.0 {
+            (duration_sec * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+        return vec![(mid, 1.0)];
+    }
     if !duration_sec.is_finite() || duration_sec <= 0.5 {
         return vec![(0.0, 2.0)];
     }
     if duration_sec < 8.0 {
-        return vec![(0.0, duration_sec.clamp(0.5, 6.0))];
+        let cap = if mode == PreviewMode::Eco { 4.0 } else { 6.0 };
+        return vec![(0.0, duration_sec.clamp(0.5, cap))];
     }
     if duration_sec < 15.0 {
         let start = (duration_sec * 0.10).max(0.0);
-        let len = (duration_sec - start - 0.5).clamp(1.0, 6.0);
+        let cap = if mode == PreviewMode::Eco { 4.0 } else { 6.0 };
+        let len = (duration_sec - start - 0.5).clamp(1.0, cap);
         return vec![(start, len)];
     }
-    let ratios: &[f64] = if duration_sec < 180.0 {
-        &[0.22, 0.60]
+    let (ratios, seg_len): (&[f64], f64) = if mode == PreviewMode::Eco {
+        (&[0.25, 0.65], 1.5)
+    } else if duration_sec < 180.0 {
+        (&[0.22, 0.60], 2.0)
     } else {
-        &[0.20, 0.50, 0.78]
+        (&[0.20, 0.50, 0.78], 2.0)
     };
-    let seg_len = 2.0;
     ratios
         .iter()
         .map(|r| {
@@ -86,10 +133,11 @@ pub(crate) fn maybe_generate(
         if !cfg.auto_preview_gif {
             return;
         }
+        let opts = PreviewOptions::from_config(&cfg);
         if cooldown().get(&work_id).await.is_some() {
             return;
         }
-        if has_ready_preview(&app, work_id).await.unwrap_or(true) {
+        if has_ready_preview(&app, work_id, opts.mode).await.unwrap_or(true) {
             return;
         }
         {
@@ -120,13 +168,14 @@ pub(crate) fn maybe_generate(
         let Ok(_permit) = PREVIEW_SEMAPHORE.acquire().await else {
             return;
         };
-        if has_ready_preview(&app, work_id).await.unwrap_or(true) {
+        if has_ready_preview(&app, work_id, opts.mode).await.unwrap_or(true) {
             return;
         }
         cooldown().insert(work_id, ()).await;
 
         if let Err(err) =
-            generate_for_work(&app, work_id, &logical_path, &ua, runtime_ticks, size_bytes).await
+            generate_for_work(&app, work_id, &logical_path, &ua, runtime_ticks, size_bytes, opts)
+                .await
         {
             let msg = format!("{err:#}");
             if msg.contains("403") || msg.contains("pmt") {
@@ -137,13 +186,16 @@ pub(crate) fn maybe_generate(
     });
 }
 
-async fn has_ready_preview(app: &App, work_id: i64) -> Result<bool> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM media_images WHERE work_id=$1 AND kind='preview' AND status='ready')",
-    )
-    .bind(work_id)
-    .fetch_one(&app.db)
-    .await?;
+async fn has_ready_preview(app: &App, work_id: i64, mode: PreviewMode) -> Result<bool> {
+    let sql = if mode == PreviewMode::StillOnly {
+        "SELECT EXISTS(SELECT 1 FROM media_images WHERE work_id=$1 AND kind IN ('preview', 'preview_still') AND status='ready')"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM media_images WHERE work_id=$1 AND kind='preview' AND status='ready')"
+    };
+    let exists: bool = sqlx::query_scalar(sql)
+        .bind(work_id)
+        .fetch_one(&app.db)
+        .await?;
     Ok(exists)
 }
 
@@ -154,6 +206,7 @@ async fn generate_for_work(
     ua: &str,
     runtime_ticks: Option<i64>,
     size_bytes: Option<i64>,
+    opts: PreviewOptions,
 ) -> Result<()> {
     let url = app.alist.resolve(logical_path, ua).await?;
     let db_runtime_sec: Option<i32> =
@@ -177,7 +230,7 @@ async fn generate_for_work(
         Uuid::new_v4().simple()
     ));
     let result = tokio::task::spawn_blocking(move || {
-        render_preview_files(&work_dir, &bridge_url, hinted_sec)
+        render_preview_files(&work_dir, &bridge_url, hinted_sec, opts)
     })
     .await?;
     let upstream_err = bridge_err.lock().await.clone();
@@ -192,16 +245,21 @@ async fn generate_for_work(
         }
     };
 
-    let gif_img = images::store_cached_bytes(&result.gif_bytes, "preview", "gif", "image/gif")
-        .await
-        .context("写入预览 GIF 缓存失败")?;
+    let mut saved_items = Vec::with_capacity(2);
+    if let Some(gif_bytes) = &result.gif_bytes {
+        let gif_img = images::store_cached_bytes(gif_bytes, "preview", "gif", "image/gif")
+            .await
+            .context("写入预览 GIF 缓存失败")?;
+        saved_items.push(("preview", gif_img));
+    }
     let jpg_img =
         images::store_cached_bytes(&result.jpg_bytes, "preview_still", "jpg", "image/jpeg")
             .await
             .context("写入静态预览图缓存失败")?;
+    saved_items.push(("preview_still", jpg_img));
 
     let mut tx = app.db.begin().await?;
-    for (kind, img) in [("preview", gif_img), ("preview_still", jpg_img)] {
+    for (kind, img) in saved_items {
         sqlx::query(
             "INSERT INTO media_images(work_id,kind,position,source_site,source_url,cache_key,content_type,status)
              VALUES($1,$2,0,'ffmpeg','',$3,$4,'ready')
@@ -485,7 +543,7 @@ async fn handle_bridge_conn(mut stream: TcpStream, state: Arc<BridgeState>) -> R
 }
 
 struct RenderedPreview {
-    gif_bytes: Vec<u8>,
+    gif_bytes: Option<Vec<u8>>,
     jpg_bytes: Vec<u8>,
     duration_sec: Option<f64>,
 }
@@ -558,15 +616,20 @@ fn extract_remote_clip(
     start: f64,
     len: f64,
     clip_path: &Path,
+    fps: u8,
+    width: u16,
+    threads: u8,
 ) -> std::result::Result<(), String> {
     let mut cmd = Command::new("ffmpeg");
+    let thread_str = threads.to_string();
+    let vf = format!("fps={fps},scale={width}:-2:flags=bilinear,setsar=1");
     cmd.args([
         "-y",
         "-hide_banner",
         "-loglevel",
         "error",
         "-threads",
-        "2",
+        &thread_str,
         "-icy",
         "0",
         "-ss",
@@ -579,7 +642,7 @@ fn extract_remote_clip(
         "-sn",
         "-dn",
         "-vf",
-        "fps=10,scale=480:-2:flags=lanczos,setsar=1",
+        &vf,
         "-c:v",
         "ffv1",
         clip_path.to_str().unwrap_or_default(),
@@ -593,10 +656,60 @@ fn extract_remote_clip(
     }
 }
 
+fn render_still_only(
+    work_dir: &Path,
+    url: &str,
+    mid_sec: f64,
+    threads: u8,
+    duration_sec: Option<f64>,
+) -> Result<RenderedPreview> {
+    let jpg_path = work_dir.join("still.jpg");
+    let thread_str = threads.to_string();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        &thread_str,
+        "-icy",
+        "0",
+        "-ss",
+        &format!("{mid_sec:.2}"),
+        "-i",
+        url,
+        "-an",
+        "-sn",
+        "-dn",
+        "-vf",
+        "scale=480:-2:flags=bilinear,setsar=1",
+        "-frames:v",
+        "1",
+        "-q:v",
+        "3",
+        jpg_path.to_str().context("无效临时路径")?,
+    ]);
+    let out = run_command_with_timeout(cmd, Duration::from_secs(30))?;
+    ensure!(
+        out.status.success(),
+        "ffmpeg 截取静态封面失败: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let jpg_bytes = std::fs::read(&jpg_path)?;
+    ensure!(!jpg_bytes.is_empty(), "静态封面产物为空");
+    Ok(RenderedPreview {
+        gif_bytes: None,
+        jpg_bytes,
+        duration_sec,
+    })
+}
+
 fn render_preview_files(
     work_dir: &Path,
     url: &str,
     hinted_sec: Option<f64>,
+    opts: PreviewOptions,
 ) -> Result<RenderedPreview> {
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
@@ -610,13 +723,31 @@ fn render_preview_files(
     let duration_sec = hinted_sec
         .filter(|d| *d > 1.0)
         .or_else(|| probe_duration(url));
-    let segments = compute_preview_segments(duration_sec.unwrap_or(60.0));
+    let eff_duration = duration_sec.unwrap_or(60.0);
+    let segments = compute_preview_segments_for_mode(eff_duration, opts.mode);
+    if opts.mode == PreviewMode::StillOnly {
+        let mid_sec = segments.first().map(|(s, _)| *s).unwrap_or(0.0);
+        return render_still_only(work_dir, url, mid_sec, opts.ffmpeg_threads, duration_sec);
+    }
+
+    let (fps, width, max_colors): (u8, u16, u16) = match opts.mode {
+        PreviewMode::Eco => (6, 280, 64),
+        PreviewMode::Standard | PreviewMode::StillOnly => (10, 360, 128),
+    };
 
     let mut clips: Vec<PathBuf> = Vec::new();
     let mut last_err = String::new();
     for (idx, (start, len)) in segments.iter().enumerate() {
         let clip_path = work_dir.join(format!("clip_{idx}.mkv"));
-        match extract_remote_clip(url, *start, *len, &clip_path) {
+        match extract_remote_clip(
+            url,
+            *start,
+            *len,
+            &clip_path,
+            fps,
+            width,
+            opts.ffmpeg_threads,
+        ) {
             Ok(()) => clips.push(clip_path),
             Err(err) => {
                 let _ = std::fs::remove_file(&clip_path);
@@ -640,7 +771,8 @@ fn render_preview_files(
     let mid_idx = n / 2;
 
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-threads", "2"]);
+    let thread_str = opts.ffmpeg_threads.to_string();
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-threads", &thread_str]);
     for clip in &clips {
         cmd.args(["-i", clip.to_str().context("无效切片路径")?]);
     }
@@ -649,19 +781,17 @@ fn render_preview_files(
     for i in 0..n {
         if i == mid_idx {
             filter.push_str(&format!(
-                "[{i}:v]split[m_gif_{i}][m_jpg_{i}];[m_gif_{i}]scale=360:-2:flags=lanczos,setsar=1[v{i}];[m_jpg_{i}]thumbnail=n=10[jpgout];"
+                "[{i}:v]split[v{i}][m_jpg_{i}];[m_jpg_{i}]thumbnail=n=10[jpgout];"
             ));
         } else {
-            filter.push_str(&format!(
-                "[{i}:v]scale=360:-2:flags=lanczos,setsar=1[v{i}];"
-            ));
+            filter.push_str(&format!("[{i}:v]null[v{i}];"));
         }
     }
     for i in 0..n {
         filter.push_str(&format!("[v{i}]"));
     }
     filter.push_str(&format!(
-        "concat=n={n}:v=1:a=0,split[ga][gb];[ga]palettegen=stats_mode=diff:max_colors=128[pal];[gb][pal]paletteuse=dither=bayer:bayer_scale=5[gifout]"
+        "concat=n={n}:v=1:a=0,split[ga][gb];[ga]palettegen=stats_mode=diff:max_colors={max_colors}[pal];[gb][pal]paletteuse=dither=bayer:bayer_scale=5[gifout]"
     ));
 
     cmd.args([
@@ -691,7 +821,7 @@ fn render_preview_files(
     let jpg_bytes = std::fs::read(&jpg_path)?;
     ensure!(!gif_bytes.is_empty() && !jpg_bytes.is_empty(), "预览产物为空");
     Ok(RenderedPreview {
-        gif_bytes,
+        gif_bytes: Some(gif_bytes),
         jpg_bytes,
         duration_sec,
     })
@@ -702,7 +832,10 @@ const _: fn() = _assert_sync::<Arc<()>>;
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_preview_segments, render_preview_files, start_range_bridge};
+    use super::{
+        compute_preview_segments_for_mode, render_preview_files, start_range_bridge, PreviewMode,
+        PreviewOptions,
+    };
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -711,19 +844,27 @@ mod tests {
 
     #[test]
     fn computes_adaptive_preview_segments() {
-        let short = compute_preview_segments(6.0);
+        let short = compute_preview_segments_for_mode(6.0, PreviewMode::Standard);
         assert_eq!(short.len(), 1);
         assert_eq!(short[0], (0.0, 6.0));
 
-        let medium = compute_preview_segments(100.0);
+        let medium = compute_preview_segments_for_mode(100.0, PreviewMode::Standard);
         assert_eq!(medium.len(), 2);
         assert!(medium.iter().all(|(s, l)| *s >= 0.0 && (*l - 2.0).abs() < 0.01));
 
-        let long = compute_preview_segments(3600.0);
+        let long = compute_preview_segments_for_mode(3600.0, PreviewMode::Standard);
         assert_eq!(long.len(), 3);
         assert!((long[0].0 - 720.0).abs() < 1.0);
         assert!((long[1].0 - 1800.0).abs() < 1.0);
         assert!((long[2].0 - 2808.0).abs() < 1.0);
+
+        let eco = compute_preview_segments_for_mode(3600.0, PreviewMode::Eco);
+        assert_eq!(eco.len(), 2);
+        assert!(eco.iter().all(|(_, l)| (*l - 1.5).abs() < 0.01));
+
+        let still = compute_preview_segments_for_mode(3600.0, PreviewMode::StillOnly);
+        assert_eq!(still.len(), 1);
+        assert!((still[0].0 - 1800.0).abs() < 1.0);
     }
 
     #[tokio::test]
@@ -819,15 +960,35 @@ mod tests {
         let bridge_url = bridge.local_url.clone();
         let work_dir = tmp.join("out");
         let rendered = tokio::task::spawn_blocking(move || {
-            render_preview_files(&work_dir, &bridge_url, None)
+            render_preview_files(&work_dir, &bridge_url, None, PreviewOptions::default())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let gif = rendered.gif_bytes.expect("standard mode should emit GIF");
+        assert!(gif.starts_with(b"GIF8"));
+        assert!(rendered.jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(rendered.duration_sec.unwrap_or(0.0) >= 15.0);
+
+        let still_dir = tmp.join("out_still");
+        let bridge_url_still = bridge.local_url.clone();
+        let still_rendered = tokio::task::spawn_blocking(move || {
+            render_preview_files(
+                &still_dir,
+                &bridge_url_still,
+                None,
+                PreviewOptions {
+                    mode: PreviewMode::StillOnly,
+                    ffmpeg_threads: 1,
+                },
+            )
         })
         .await
         .unwrap()
         .unwrap();
         drop(bridge);
-        assert!(rendered.gif_bytes.starts_with(b"GIF8"));
-        assert!(rendered.jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
-        assert!(rendered.duration_sec.unwrap_or(0.0) >= 15.0);
+        assert!(still_rendered.gif_bytes.is_none());
+        assert!(still_rendered.jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
         drop(server);
         let _ = std::fs::remove_dir_all(&tmp);
     }

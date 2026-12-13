@@ -134,6 +134,8 @@ export const adminApi = {
   getScrapingSettings: () => request('/api/admin/settings/scraping'),
   saveScrapingSettings: (cfg) => request('/api/admin/settings/scraping', cfg),
   testScrapingSettings: (site) => request('/api/admin/settings/scraping/test', site ? { site } : {}),
+  getCacheStats: () => request('/api/admin/cache/stats'),
+  cleanupCache: (mode = 'orphans') => request('/api/admin/cache/cleanup', { mode }),
   listActiveSessions: () => request('/api/admin/sessions'),
   listUsersAndSessions: () => request('/api/admin/users'),
   saveUser: (payload) => request('/api/admin/users', payload),

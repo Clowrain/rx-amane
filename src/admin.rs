@@ -2,6 +2,7 @@
 
 use crate::{
     auth::Owner,
+    images,
     net::{self, NetClient, ScrapingNetworkConfig, SITE_ORDER},
     recognizer,
     sites,
@@ -38,6 +39,8 @@ pub fn routes() -> Router<App> {
             get(get_scraping_settings).post(save_scraping_settings),
         )
         .route("/settings/scraping/test", post(test_scraping_settings))
+        .route("/cache/stats", get(get_cache_stats))
+        .route("/cache/cleanup", post(run_cache_cleanup))
 }
 
 fn parse_work_id(raw: &str) -> Result<i64> {
@@ -663,7 +666,43 @@ async fn save_scraping_settings(
     let saved = net::save_config(&app.db, cfg)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    app.image_client_cache_enabled.store(
+        saved.image_client_cache_enabled,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Ok(Json(saved.redacted_view()))
+}
+
+async fn get_cache_stats(
+    State(app): State<App>,
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    let cfg = net::load_config(&app.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let stats = images::collect_cache_stats(&app.db, &cfg)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(stats)))
+}
+
+#[derive(Deserialize, Default)]
+struct CacheCleanupRequest {
+    #[serde(default)]
+    mode: String,
+}
+
+async fn run_cache_cleanup(
+    State(app): State<App>,
+    Json(req): Json<CacheCleanupRequest>,
+) -> std::result::Result<Json<Value>, (StatusCode, String)> {
+    let cfg = net::load_config(&app.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let evict_quota = req.mode.trim().eq_ignore_ascii_case("evict");
+    let report = images::cleanup_cache(&app.db, &cfg, evict_quota)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(report)))
 }
 
 #[derive(Deserialize, Default)]

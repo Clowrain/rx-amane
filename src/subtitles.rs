@@ -412,7 +412,7 @@ fn build_subtitle_response(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-const SUBTITLE_CACHE_DIR: &str = "data/subtitles";
+pub(crate) const SUBTITLE_CACHE_DIR: &str = "data/subtitles";
 
 pub fn safe_subtitle_cache_path(cache_key: &str) -> Option<PathBuf> {
     if cache_key.is_empty()
